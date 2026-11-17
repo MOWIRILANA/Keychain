@@ -1,7 +1,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
-#include <math.h>
+#include <stdlib.h>
+#include <stdint.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -16,14 +17,17 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
+#include "../lib/eye.h"
+#include "../lib/imu.h"
+
 // ============================================================
 // CONFIGURATION
 // ESP32-C3 Super Mini
 // OLED SSD1306 128x64 I2C
 // ============================================================
 
-#define OLED_WIDTH       128
-#define OLED_HEIGHT      64
+#define OLED_WIDTH       EYE_DISPLAY_WIDTH
+#define OLED_HEIGHT      EYE_DISPLAY_HEIGHT
 #define OLED_ADDR        0x3C
 
 #define I2C_SDA_GPIO     GPIO_NUM_4
@@ -31,6 +35,8 @@
 #define I2C_FREQ_HZ      100000
 
 #define LED_GPIO         GPIO_NUM_8
+#define TOUCH_GPIO       GPIO_NUM_3
+#define TOUCH_DEBOUNCE_SAMPLES 3
 
 #define MAX_AP_RECORDS   20
 
@@ -43,7 +49,7 @@ static const char *TAG = "ESP32_EYE";
 static i2c_master_bus_handle_t i2c_bus;
 static i2c_master_dev_handle_t oled_dev;
 
-static uint8_t framebuffer[OLED_WIDTH * OLED_HEIGHT / 8];
+static uint8_t framebuffer[EYE_FRAMEBUFFER_SIZE];
 
 // ============================================================
 // OLED LOW-LEVEL I2C
@@ -161,166 +167,6 @@ static void oled_init(void)
 }
 
 // ============================================================
-// FRAMEBUFFER GRAPHICS
-// ============================================================
-
-static void draw_pixel(int x, int y, bool color)
-{
-    if (x < 0 || x >= OLED_WIDTH ||
-        y < 0 || y >= OLED_HEIGHT) {
-        return;
-    }
-
-    size_t index = x + (y / 8) * OLED_WIDTH;
-    uint8_t mask = 1U << (y % 8);
-
-    if (color) {
-        framebuffer[index] |= mask;
-    } else {
-        framebuffer[index] &= (uint8_t)~mask;
-    }
-}
-
-static void clear_screen(void)
-{
-    memset(framebuffer, 0, sizeof(framebuffer));
-}
-
-static void draw_filled_ellipse(
-    int cx,
-    int cy,
-    int rx,
-    int ry,
-    bool color
-)
-{
-    if (rx <= 0 || ry <= 0) {
-        return;
-    }
-
-    for (int y = -ry; y <= ry; y++) {
-        for (int x = -rx; x <= rx; x++) {
-            float dx = (float)x / rx;
-            float dy = (float)y / ry;
-
-            if ((dx * dx + dy * dy) <= 1.0f) {
-                draw_pixel(cx + x, cy + y, color);
-            }
-        }
-    }
-}
-
-static void draw_filled_circle(
-    int cx,
-    int cy,
-    int radius,
-    bool color
-)
-{
-    draw_filled_ellipse(
-        cx,
-        cy,
-        radius,
-        radius,
-        color
-    );
-}
-
-// ============================================================
-// EYE ANIMATION
-// ============================================================
-
-static void draw_eye(
-    int cx,
-    int cy,
-    int eye_width,
-    int eye_height,
-    int pupil_offset_x,
-    int pupil_offset_y,
-    bool blink
-)
-{
-    // Eye is horizontally centered at cx.
-    if (blink) {
-        // Closed eyelid
-        draw_filled_ellipse(
-            cx,
-            cy,
-            eye_width,
-            2,
-            true
-        );
-
-        draw_filled_ellipse(
-            cx,
-            cy,
-            eye_width - 3,
-            1,
-            false
-        );
-
-        return;
-    }
-
-    // White eyeball
-    draw_filled_ellipse(
-        cx,
-        cy,
-        eye_width,
-        eye_height,
-        true
-    );
-
-    // Black pupil
-    draw_filled_circle(
-        cx + pupil_offset_x,
-        cy + pupil_offset_y,
-        7,
-        false
-    );
-
-    // White reflection
-    draw_filled_circle(
-        cx + pupil_offset_x - 2,
-        cy + pupil_offset_y - 3,
-        2,
-        true
-    );
-}
-
-static void draw_eyes(
-    int eye_height,
-    int pupil_offset_x,
-    int pupil_offset_y,
-    bool blink
-)
-{
-    clear_screen();
-
-    // Left eye
-    draw_eye(
-        36,             // Center X
-        32,             // Center Y
-        25,             // Half width
-        eye_height,     // Half height
-        pupil_offset_x,
-        pupil_offset_y,
-        blink
-    );
-
-    // Right eye
-    draw_eye(
-        92,
-        32,
-        25,
-        eye_height,
-        pupil_offset_x,
-        pupil_offset_y,
-        blink
-    );
-}
-
-// ============================================================
 // SEND FRAMEBUFFER TO OLED
 // ============================================================
 
@@ -351,10 +197,7 @@ static void oled_update(void)
     );
 
     ESP_ERROR_CHECK(
-        oled_write_data(
-            framebuffer,
-            sizeof(framebuffer)
-        )
+        oled_write_data(framebuffer, sizeof(framebuffer))
     );
 }
 
@@ -366,63 +209,19 @@ static void eye_animation_task(void *arg)
 {
     (void)arg;
 
-    int pupil_x = 0;
-    int pupil_y = 0;
+    eye_animation_t animation;
+    ESP_ERROR_CHECK(eye_animation_init(&animation));
 
     while (1) {
-        // Look straight ahead
-        pupil_x = 0;
-        pupil_y = 0;
-
-        draw_eyes(18, pupil_x, pupil_y, false);
+        uint32_t delay_ms;
+        ESP_ERROR_CHECK(eye_animation_next(
+            &animation,
+            framebuffer,
+            sizeof(framebuffer),
+            &delay_ms
+        ));
         oled_update();
-
-        vTaskDelay(pdMS_TO_TICKS(1800));
-
-        // Look left
-        pupil_x = -5;
-
-        draw_eyes(18, pupil_x, pupil_y, false);
-        oled_update();
-
-        vTaskDelay(pdMS_TO_TICKS(700));
-
-        // Look right
-        pupil_x = 5;
-
-        draw_eyes(18, pupil_x, pupil_y, false);
-        oled_update();
-
-        vTaskDelay(pdMS_TO_TICKS(700));
-
-        // Look upward
-        pupil_x = 0;
-        pupil_y = -4;
-
-        draw_eyes(18, pupil_x, pupil_y, false);
-        oled_update();
-
-        vTaskDelay(pdMS_TO_TICKS(700));
-
-        // Look downward
-        pupil_y = 4;
-
-        draw_eyes(18, pupil_x, pupil_y, false);
-        oled_update();
-
-        vTaskDelay(pdMS_TO_TICKS(700));
-
-        // Blink animation
-        draw_eyes(18, 0, 0, true);
-        oled_update();
-
-        vTaskDelay(pdMS_TO_TICKS(150));
-
-        // Open eyes
-        draw_eyes(18, 0, 0, false);
-        oled_update();
-
-        vTaskDelay(pdMS_TO_TICKS(2500));
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
 }
 
@@ -458,6 +257,90 @@ static void led_blink_task(void *arg)
         );
 
         vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+static void imu_read_task(void *arg)
+{
+    (void)arg;
+
+    while (1) {
+        imu_data_t data;
+        esp_err_t result = imu_read(&data);
+        if (result == ESP_OK) {
+            ESP_LOGI(
+                "MPU6050",
+                "Accel[g] X=%.2f Y=%.2f Z=%.2f | "
+                "Gyro[dps] X=%.2f Y=%.2f Z=%.2f | Temp=%.2f C",
+                (double)data.accel_x_g,
+                (double)data.accel_y_g,
+                (double)data.accel_z_g,
+                (double)data.gyro_x_dps,
+                (double)data.gyro_y_dps,
+                (double)data.gyro_z_dps,
+                (double)data.temperature_c
+            );
+        } else {
+            ESP_LOGE(
+                "MPU6050",
+                "Failed to read sensor: %s",
+                esp_err_to_name(result)
+            );
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void touch_sensor_init(void)
+{
+    const gpio_config_t touch_config = {
+        .pin_bit_mask = 1ULL << TOUCH_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+
+    ESP_ERROR_CHECK(gpio_config(&touch_config));
+}
+
+static void touch_sensor_task(void *arg)
+{
+    (void)arg;
+
+    int stable_state = gpio_get_level(TOUCH_GPIO);
+    int candidate_state = stable_state;
+    unsigned int consecutive_samples = 0;
+
+    ESP_LOGI(
+        TAG,
+        "Touch sensor ready on GPIO%d; state=%s",
+        TOUCH_GPIO,
+        stable_state ? "touched" : "released"
+    );
+
+    while (1) {
+        int current_state = gpio_get_level(TOUCH_GPIO);
+
+        if (current_state != candidate_state) {
+            candidate_state = current_state;
+            consecutive_samples = 1;
+        } else if (consecutive_samples < TOUCH_DEBOUNCE_SAMPLES) {
+            consecutive_samples++;
+        }
+
+        if (consecutive_samples >= TOUCH_DEBOUNCE_SAMPLES &&
+            candidate_state != stable_state) {
+            stable_state = candidate_state;
+            ESP_LOGI(
+                TAG,
+                "Touch %s",
+                stable_state ? "detected" : "released"
+            );
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
@@ -626,12 +509,34 @@ void app_main(void)
         "ESP32-C3 Super Mini started"
     );
 
+    touch_sensor_init();
+
     // Initialize OLED first.
     oled_init();
 
     // Display initial eyes.
-    draw_eyes(18, 0, 0, false);
+    ESP_ERROR_CHECK(eye_draw_frame(
+        framebuffer,
+        sizeof(framebuffer),
+        18,
+        0,
+        0,
+        false
+    ));
     oled_update();
+
+    bool imu_ready = false;
+    esp_err_t imu_result = imu_init(i2c_bus);
+    if (imu_result == ESP_OK) {
+        imu_ready = true;
+        ESP_LOGI(TAG, "MPU6050 initialized");
+    } else {
+        ESP_LOGE(
+            TAG,
+            "MPU6050 initialization failed: %s",
+            esp_err_to_name(imu_result)
+        );
+    }
 
     // Initialize WiFi once.
     wifi_init_scanner();
@@ -655,6 +560,36 @@ void app_main(void)
         );
 
         abort();
+    }
+
+    task_ret = xTaskCreate(
+        touch_sensor_task,
+        "touch_sensor",
+        2048,
+        NULL,
+        1,
+        NULL
+    );
+
+    if (task_ret != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create touch sensor task");
+        abort();
+    }
+
+    if (imu_ready) {
+        task_ret = xTaskCreate(
+            imu_read_task,
+            "imu_read",
+            3072,
+            NULL,
+            1,
+            NULL
+        );
+
+        if (task_ret != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create MPU6050 task");
+            abort();
+        }
     }
 
     task_ret = xTaskCreate(
