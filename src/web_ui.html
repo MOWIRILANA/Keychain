@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Keychain Studio</title>
+<style>
+:root{--bg:#0b101b;--card:#131b2e;--line:#24314f;--txt:#eaf0ff;--mut:#8fa0c7;--acc:#38bdf8;--ok:#22c55e;--err:#ef4444}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt);padding:16px}
+.wrap{max-width:680px;margin:0 auto}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+h1{font-size:1.25rem;margin:0}
+.pill{font-size:.78rem;padding:4px 10px;border-radius:999px;background:#1a2640;border:1px solid var(--line);color:var(--acc)}
+.preview-box{background:#05080f;border:2px solid var(--line);border-radius:16px;padding:12px;display:flex;flex-direction:column;align-items:center;margin-bottom:14px}
+canvas{width:256px;height:128px;image-rendering:pixelated;border-radius:8px;background:#000}
+.tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
+.tab{padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--mut);font-weight:600;cursor:pointer}
+.tab.active{background:var(--acc);color:#06121f;border-color:var(--acc)}
+.panel{display:none;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.panel.active{display:block}
+.themes{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px}
+.tbtn{padding:12px 8px;border-radius:12px;border:1px solid var(--line);background:#0f1729;color:var(--txt);cursor:pointer;text-align:center;transition:.15s}
+.tbtn:hover{border-color:var(--acc)}
+.tbtn.active{border-color:var(--acc);background:#122947;box-shadow:0 0 0 1px var(--acc) inset}
+.tbtn .ico{font-size:1.45rem;display:block;margin-bottom:4px}
+.tbtn .lbl{font-size:.85rem;font-weight:600}
+.row{margin-bottom:12px}
+label{display:flex;justify-content:space-between;font-size:.88rem;color:var(--mut);margin-bottom:4px}
+input[type=range]{width:100%;accent-color:var(--acc)}
+input[type=text],input[type=password],input[type=file]{width:100%;padding:10px;border-radius:8px;border:1px solid var(--line);background:#0b1120;color:var(--txt)}
+.checks{display:flex;gap:18px;flex-wrap:wrap;margin:12px 0}
+.checks label{display:flex;align-items:center;gap:8px;color:var(--txt);cursor:pointer;margin:0}
+.btn{width:100%;padding:11px;border:0;border-radius:10px;background:var(--acc);color:#06121f;font-weight:700;cursor:pointer;font-size:.95rem}
+.btn.sec{background:#1d2b47;color:var(--txt);border:1px solid var(--line)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.msg{margin-top:10px;font-size:.85rem;min-height:1.2em;color:var(--mut)}
+.msg.ok{color:var(--ok)}.msg.err{color:var(--err)}
+.net-list{margin:10px 0;max-height:180px;overflow:auto;display:flex;flex-direction:column;gap:6px}
+.net{display:flex;justify-content:space-between;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#0b1120;cursor:pointer;font-size:.88rem}
+.net:hover{border-color:var(--acc)}
+.kv{display:grid;grid-template-columns:1fr auto;gap:6px 12px;font-size:.86rem;margin-bottom:14px}
+.kv span:nth-child(odd){color:var(--mut)}
+.bar{height:10px;border-radius:999px;background:#0b1120;border:1px solid var(--line);overflow:hidden;margin:10px 0}
+.bar>div{height:100%;width:0%;background:var(--acc);transition:width .15s}
+@media(max-width:480px){.themes{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Keychain Studio</h1>
+    <span id="hdrPill" class="pill">Loading...</span>
+  </header>
+
+  <div class="preview-box">
+    <canvas id="oled" width="128" height="64"></canvas>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="theme">Emoji Theme</button>
+    <button class="tab" data-tab="wifi">Wi-Fi Setup</button>
+    <button class="tab" data-tab="ota">OTA & Info</button>
+  </div>
+
+  <section id="tab-theme" class="panel active">
+    <div class="themes" id="themeGrid"></div>
+    <div class="row">
+      <label>Animation Speed <strong id="spdVal">100%</strong></label>
+      <input id="spd" type="range" min="50" max="200" step="10" value="100">
+    </div>
+    <div class="row">
+      <label>Eye Height <strong id="hgtVal">18</strong></label>
+      <input id="hgt" type="range" min="10" max="24" step="1" value="18">
+    </div>
+    <div class="checks">
+      <label><input id="blink" type="checkbox" checked> Auto Blink</label>
+      <label><input id="inv" type="checkbox"> Invert OLED</label>
+    </div>
+    <button id="saveTheme" class="btn">Save & Apply Theme</button>
+    <div id="themeMsg" class="msg"></div>
+  </section>
+
+  <section id="tab-wifi" class="panel">
+    <div class="kv" id="wifiKv"></div>
+    <button id="scanBtn" class="btn sec" type="button">Scan Wi-Fi Networks</button>
+    <div id="netList" class="net-list"></div>
+    <div class="row" style="margin-top:12px">
+      <label>Router SSID</label>
+      <input id="ssid" type="text" maxlength="32" placeholder="Enter Wi-Fi name">
+    </div>
+    <div class="row">
+      <label>Password</label>
+      <input id="pass" type="password" maxlength="64" placeholder="Leave blank if open network">
+    </div>
+    <div class="checks">
+      <label><input id="staEn" type="checkbox" checked> Connect to Router</label>
+    </div>
+    <button id="saveWifi" class="btn">Save Wi-Fi & Connect</button>
+    <div id="wifiMsg" class="msg"></div>
+  </section>
+
+  <section id="tab-ota" class="panel">
+    <div class="kv" id="infoKv"></div>
+    <div class="row">
+      <label>Firmware Binary (.bin)</label>
+      <input id="otaFile" type="file" accept=".bin">
+    </div>
+    <div class="bar"><div id="otaBar"></div></div>
+    <button id="otaBtn" class="btn">Upload & Flash OTA</button>
+    <div id="otaMsg" class="msg"></div>
+  </section>
+</div>
+
+<script>
+const THEMES=[
+  {id:0,name:"normal",label:"Normal",ico:"👀"},
+  {id:1,name:"happy",label:"Happy",ico:"😊"},
+  {id:2,name:"angry",label:"Angry",ico:"😠"},
+  {id:3,name:"sleepy",label:"Sleepy",ico:"😴"},
+  {id:4,name:"love",label:"Love",ico:"😍"},
+  {id:5,name:"wink",label:"Wink",ico:"😉"}
+];
+let state={theme:0,speed_pct:100,eye_height:18,auto_blink:true,invert:false};
+const $=id=>document.getElementById(id);
+
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tab,.panel').forEach(el=>el.classList.remove('active'));
+  b.classList.add('active');
+  $('tab-'+b.dataset.tab).classList.add('active');
+});
+
+function renderThemeButtons(){
+  const g=$('themeGrid');
+  g.innerHTML='';
+  THEMES.forEach(t=>{
+    const b=document.createElement('button');
+    b.type='button';
+    b.className='tbtn'+(state.theme===t.id?' active':'');
+    b.innerHTML=`<span class="ico">${t.ico}</span><span class="lbl">${t.label}</span>`;
+    b.onclick=()=>{state.theme=t.id;renderThemeButtons();pushTheme();};
+    g.appendChild(b);
+  });
+}
+
+function setMsg(id,txt,cls=''){
+  const el=$(id);
+  el.textContent=txt;
+  el.className='msg '+cls;
+}
+
+function drawPreview(){
+  const c=$('oled'),ctx=c.getContext('2d');
+  const bg=state.invert?'#38bdf8':'#000000';
+  const fg=state.invert?'#000000':'#38bdf8';
+  ctx.fillStyle=bg;ctx.fillRect(0,0,128,64);
+  const t=Date.now()/1000,blink=state.auto_blink&&((t%4.2)>4.02);
+  const px=blink?0:Math.round(Math.sin(t*1.6)*4);
+  const h=state.eye_height;
+  [36,92].forEach((cx,idx)=>{
+    const left=idx===0;
+    ctx.fillStyle=fg;
+    if(blink){ctx.beginPath();ctx.ellipse(cx,32,25,2,0,0,7);ctx.fill();return;}
+    if(state.theme===1||(state.theme===5&&!left)){
+      ctx.beginPath();ctx.ellipse(cx,36,25,h,0,Math.PI,0);ctx.fill();
+      ctx.fillStyle=bg;ctx.beginPath();ctx.ellipse(cx,40,21,h-2,0,Math.PI,0);ctx.fill();
+      return;
+    }
+    if(state.theme===4){
+      const r=Math.max(7,Math.round(h*0.6));
+      ctx.beginPath();
+      ctx.arc(cx-r+1,32-r/2,r,0,7);
+      ctx.arc(cx+r-1,32-r/2,r,0,7);
+      ctx.moveTo(cx-2*r+1,34-r/2);ctx.lineTo(cx+2*r-1,34-r/2);ctx.lineTo(cx,32+h);ctx.fill();
+      ctx.fillStyle=bg;ctx.beginPath();ctx.arc(cx-r/2-2,30-r/2,2,0,7);ctx.fill();
+      return;
+    }
+    ctx.beginPath();ctx.ellipse(cx,32,25,h,0,0,7);ctx.fill();
+    ctx.fillStyle=bg;ctx.beginPath();ctx.arc(cx+px,32+(state.theme===3?4:0),state.theme===2?5:7,0,7);ctx.fill();
+    ctx.fillStyle=fg;ctx.beginPath();ctx.arc(cx+px-2,29+(state.theme===3?4:0),2,0,7);ctx.fill();
+    if(state.theme===2){
+      ctx.fillStyle=bg;ctx.beginPath();
+      if(left){ctx.moveTo(cx-4,31-h);ctx.lineTo(cx+27,31-h);ctx.lineTo(cx+27,31-h/2+2);}
+      else{ctx.moveTo(cx-27,31-h);ctx.lineTo(cx+4,31-h);ctx.lineTo(cx-27,31-h/2+2);}
+      ctx.fill();
+    }else if(state.theme===3){
+      ctx.fillStyle=bg;ctx.fillRect(cx-26,0,52,30);
+      ctx.fillStyle=fg;ctx.fillRect(cx-23,30,46,2);
+    }
+  });
+  requestAnimationFrame(drawPreview);
+}
+
+async function pushTheme(){
+  state.speed_pct=+$('spd').value;
+  state.eye_height=+$('hgt').value;
+  state.auto_blink=$('blink').checked;
+  state.invert=$('inv').checked;
+  try{
+    const r=await fetch('/api/theme',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(state)});
+    const j=await r.json();
+    if(!r.ok||!j.ok) throw new Error(j.error||'Failed');
+    $('hdrPill').textContent='Theme: '+THEMES[state.theme].label;
+    setMsg('themeMsg','Applied & saved to ESP32!','ok');
+  }catch(e){setMsg('themeMsg',e.message,'err');}
+}
+
+async function loadStatus(){
+  try{
+    const r=await fetch('/api/status');
+    const d=await r.json();
+    state={theme:d.eye.theme,speed_pct:d.eye.speed_pct,eye_height:d.eye.eye_height,auto_blink:d.eye.auto_blink,invert:d.eye.invert};
+    $('spd').value=state.speed_pct;$('spdVal').textContent=state.speed_pct+'%';
+    $('hgt').value=state.eye_height;$('hgtVal').textContent=state.eye_height;
+    $('blink').checked=state.auto_blink;$('inv').checked=state.invert;
+    if(!$('ssid').value) $('ssid').value=d.wifi.sta_ssid||'';
+    $('staEn').checked=d.wifi.sta_enabled;
+    $('hdrPill').textContent='Theme: '+(THEMES[state.theme]?.label||d.eye.theme_name);
+    renderThemeButtons();
+    $('wifiKv').innerHTML=
+      `<span>Hotspot (SoftAP)</span><strong>${d.wifi.ap_ssid} (${d.wifi.ap_ip})</strong>`+
+      `<span>Router (STA)</span><strong>${d.wifi.sta_connected?('Connected: '+d.wifi.sta_ip+' ('+d.wifi.rssi+' dBm)'):(d.wifi.sta_connecting?'Connecting...':'Disconnected')}</strong>`+
+      `<span>Saved SSID</span><strong>${d.wifi.sta_ssid||'(none)'}</strong>`;
+    $('infoKv').innerHTML=
+      `<span>Running Partition</span><strong>${d.sys.partition}</strong>`+
+      `<span>Free Heap</span><strong>${Math.round(d.sys.free_heap/1024)} KB</strong>`+
+      `<span>Touch Sensor</span><strong>${d.hw.touched?'Touched':'Released'}</strong>`+
+      `<span>MPU6050 IMU</span><strong>${d.hw.imu_ready?(`X:${d.hw.ax.toFixed(2)} Y:${d.hw.ay.toFixed(2)} Z:${d.hw.az.toFixed(2)} g (${d.hw.temp.toFixed(1)} C)`):'Not detected'}</strong>`;
+  }catch(e){}
+}
+
+$('spd').oninput=()=>$('spdVal').textContent=$('spd').value+'%';
+$('hgt').oninput=()=>$('hgtVal').textContent=$('hgt').value;
+$('saveTheme').onclick=pushTheme;
+$('blink').onchange=pushTheme;
+$('inv').onchange=pushTheme;
+
+$('scanBtn').onclick=async()=>{
+  setMsg('wifiMsg','Scanning nearby networks...');
+  $('scanBtn').disabled=true;
+  try{
+    const r=await fetch('/api/wifi/scan');
+    const j=await r.json();
+    const list=$('netList');list.innerHTML='';
+    (j.networks||[]).forEach(n=>{
+      const div=document.createElement('div');div.className='net';
+      div.innerHTML=`<span>${n.ssid||'(hidden)'}</span><span>${n.rssi} dBm</span>`;
+      div.onclick=()=>{if(n.ssid){$('ssid').value=n.ssid;$('staEn').checked=true;}};
+      list.appendChild(div);
+    });
+    setMsg('wifiMsg',`Found ${(j.networks||[]).length} networks`,'ok');
+  }catch(e){setMsg('wifiMsg','Scan failed','err');}
+  $('scanBtn').disabled=false;
+};
+
+$('saveWifi').onclick=async()=>{
+  setMsg('wifiMsg','Saving & connecting...');
+  try{
+    const body={ssid:$('ssid').value.trim(),password:$('pass').value,enabled:$('staEn').checked};
+    const r=await fetch('/api/wifi/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const j=await r.json();
+    if(!r.ok||!j.ok) throw new Error(j.error||'Failed');
+    setMsg('wifiMsg','Saved! Checking router connection...','ok');
+    setTimeout(loadStatus,2500);setTimeout(loadStatus,5500);
+  }catch(e){setMsg('wifiMsg',e.message,'err');}
+};
+
+$('otaBtn').onclick=()=>{
+  const f=$('otaFile').files[0];
+  if(!f){setMsg('otaMsg','Select a .bin file first','err');return;}
+  $('otaBtn').disabled=true;$('otaBar').style.width='0%';
+  setMsg('otaMsg','Uploading firmware...');
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/ota',true);
+  xhr.upload.onprogress=e=>{
+    if(e.lengthComputable){$('otaBar').style.width=Math.round((e.loaded/e.total)*100)+'%';}
+  };
+  xhr.onload=()=>{
+    if(xhr.status===200){
+      $('otaBar').style.width='100%';
+      setMsg('otaMsg','OTA complete! Rebooting ESP32...','ok');
+      setTimeout(()=>location.reload(),6000);
+    }else{
+      setMsg('otaMsg','OTA failed: '+xhr.responseText,'err');
+      $('otaBtn').disabled=false;
+    }
+  };
+  xhr.onerror=()=>{setMsg('otaMsg','Upload error','err');$('otaBtn').disabled=false;};
+  xhr.send(f);
+};
+
+loadStatus();
+setInterval(loadStatus,4000);
+requestAnimationFrame(drawPreview);
+</script>
+</body>
+</html>
