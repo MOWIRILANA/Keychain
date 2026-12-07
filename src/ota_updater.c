@@ -65,7 +65,7 @@ esp_err_t ota_updater_begin(
 
     esp_err_t err = esp_ota_begin(
         next_part,
-        OTA_WITH_SEQUENTIAL_SIZE,
+        OTA_WITH_SEQUENTIAL_WRITES,
         &session->handle
     );
     if (err != ESP_OK) {

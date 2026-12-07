@@ -10,6 +10,13 @@ idf_component_register(
     INCLUDE_DIRS
         "."
         "../lib"
-    EMBED_TXTFILES
-        "web_ui.html"
+        "${CMAKE_CURRENT_BINARY_DIR}"
 )
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_LIST_DIR}/web_ui.html"
+)
+
+file(READ "${CMAKE_CURRENT_LIST_DIR}/web_ui.html" WEB_UI_HTML)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/web_ui.h"
+     "static const char web_ui_html[] = R\"rawliteral(${WEB_UI_HTML})rawliteral\";\n")

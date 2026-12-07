@@ -1,7 +1,9 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -12,6 +14,7 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_netif_sntp.h"
 
 #include "../lib/app_config.h"
 #include "../lib/eye.h"
@@ -37,6 +40,7 @@
 #define LED_GPIO         GPIO_NUM_8
 #define TOUCH_GPIO       GPIO_NUM_3
 #define TOUCH_DEBOUNCE_SAMPLES 3
+#define TOUCH_HOLD_DURATION_MS 800
 
 static const char *TAG = "ESP32_EYE";
 
@@ -52,6 +56,16 @@ static SemaphoreHandle_t telemetry_mutex;
 static bool imu_ready;
 static imu_data_t latest_imu;
 static bool touch_active;
+static bool info_screen_active;
+static TickType_t dizzy_until;
+
+#define IMU_SAMPLE_INTERVAL_MS 50
+#define IMU_LOG_INTERVAL_MS 1000
+#define IMU_RETRY_INTERVAL_MS 2000
+#define DIZZY_REACTION_DURATION_MS 3000
+#define IMU_ACCEL_DELTA_THRESHOLD_SQ 0.18f
+#define IMU_GYRO_THRESHOLD_SQ 40000.0f
+#define IMU_MOTION_SAMPLES_REQUIRED 3
 
 // ============================================================
 // OLED LOW-LEVEL I2C
@@ -196,6 +210,9 @@ static bool eye_config_equal(const eye_config_t *a, const eye_config_t *b)
            a->invert == b->invert;
 }
 
+static bool dizzy_reaction_active(void);
+static bool is_info_screen_active(void);
+
 static void wait_frame_or_config_change(
     uint32_t delay_ms,
     const eye_config_t *last_cfg
@@ -214,10 +231,62 @@ static void wait_frame_or_config_change(
 
         eye_config_t current;
         app_config_get_eye(&current);
-        if (!eye_config_equal(&current, last_cfg)) {
+        if (!eye_config_equal(&current, last_cfg) ||
+            dizzy_reaction_active() || is_info_screen_active()) {
             break;
         }
     }
+}
+
+static bool is_info_screen_active(void)
+{
+    xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
+    bool active = info_screen_active;
+    xSemaphoreGive(telemetry_mutex);
+    return active;
+}
+
+static bool dizzy_reaction_active(void)
+{
+    xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
+    bool active = (int32_t)(dizzy_until - xTaskGetTickCount()) > 0;
+    xSemaphoreGive(telemetry_mutex);
+    return active;
+}
+
+static void draw_time_and_temperature(const eye_config_t *config)
+{
+    char time_text[6] = "--:--";
+    char temperature_text[20] = "TEMP --.-C";
+    time_t now = time(NULL);
+
+    if (now >= (time_t)1704067200) {
+        struct tm local_time;
+        if (localtime_r(&now, &local_time) != NULL) {
+            strftime(time_text, sizeof(time_text), "%H:%M", &local_time);
+        }
+    }
+
+    xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
+    bool temperature_available = imu_ready;
+    float temperature_c = latest_imu.temperature_c;
+    xSemaphoreGive(telemetry_mutex);
+    if (temperature_available) {
+        snprintf(
+            temperature_text,
+            sizeof(temperature_text),
+            "TEMP %.1fC",
+            (double)temperature_c
+        );
+    }
+
+    ESP_ERROR_CHECK(eye_draw_info_frame(
+        framebuffer,
+        sizeof(framebuffer),
+        time_text,
+        temperature_text,
+        config->invert
+    ));
 }
 
 static void eye_animation_task(void *arg)
@@ -226,10 +295,30 @@ static void eye_animation_task(void *arg)
 
     eye_animation_t animation;
     ESP_ERROR_CHECK(eye_animation_init(&animation));
+    size_t dizzy_frame = 0;
 
     while (1) {
         eye_config_t cfg;
         app_config_get_eye(&cfg);
+
+        if (is_info_screen_active()) {
+            draw_time_and_temperature(&cfg);
+            oled_update();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+
+        if (dizzy_reaction_active()) {
+            ESP_ERROR_CHECK(eye_draw_dizzy_frame(
+                framebuffer,
+                sizeof(framebuffer),
+                &cfg,
+                dizzy_frame++
+            ));
+            oled_update();
+            vTaskDelay(pdMS_TO_TICKS(120));
+            continue;
+        }
 
         uint32_t delay_ms = 0;
         ESP_ERROR_CHECK(eye_animation_next_with_config(
@@ -268,35 +357,110 @@ static void imu_read_task(void *arg)
 {
     (void)arg;
 
+    imu_data_t previous_data = {0};
+    bool have_previous_data = false;
+    unsigned int motion_samples = 0;
+    TickType_t last_log = xTaskGetTickCount();
+
     while (1) {
+        xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
+        bool ready = imu_ready;
+        xSemaphoreGive(telemetry_mutex);
+
+        if (!ready) {
+            esp_err_t init_result = imu_init(i2c_bus);
+            if (init_result == ESP_OK) {
+                xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
+                imu_ready = true;
+                xSemaphoreGive(telemetry_mutex);
+                have_previous_data = false;
+                ESP_LOGI(TAG, "MPU6050 initialized after retry");
+            } else {
+                ESP_LOGW(
+                    TAG,
+                    "MPU6050 init retry failed: %s",
+                    esp_err_to_name(init_result)
+                );
+                vTaskDelay(pdMS_TO_TICKS(IMU_RETRY_INTERVAL_MS));
+                continue;
+            }
+        }
+
         imu_data_t data;
         esp_err_t result = imu_read(&data);
         if (result == ESP_OK) {
+            bool moving = false;
+            if (have_previous_data) {
+                float accel_dx = data.accel_x_g - previous_data.accel_x_g;
+                float accel_dy = data.accel_y_g - previous_data.accel_y_g;
+                float accel_dz = data.accel_z_g - previous_data.accel_z_g;
+                float gyro_x = data.gyro_x_dps;
+                float gyro_y = data.gyro_y_dps;
+                float gyro_z = data.gyro_z_dps;
+                float accel_delta_sq =
+                    accel_dx * accel_dx +
+                    accel_dy * accel_dy +
+                    accel_dz * accel_dz;
+                float gyro_speed_sq =
+                    gyro_x * gyro_x +
+                    gyro_y * gyro_y +
+                    gyro_z * gyro_z;
+                moving =
+                    accel_delta_sq >= IMU_ACCEL_DELTA_THRESHOLD_SQ ||
+                    gyro_speed_sq >= IMU_GYRO_THRESHOLD_SQ;
+            }
+            previous_data = data;
+            have_previous_data = true;
+
+            if (moving) {
+                motion_samples++;
+                if (motion_samples >= IMU_MOTION_SAMPLES_REQUIRED) {
+                    xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
+                    dizzy_until = xTaskGetTickCount() +
+                        pdMS_TO_TICKS(DIZZY_REACTION_DURATION_MS);
+                    xSemaphoreGive(telemetry_mutex);
+                    motion_samples = 0;
+                    ESP_LOGI(TAG, "Strong movement detected; dizzy reaction");
+                }
+            } else {
+                motion_samples = 0;
+            }
+
             xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
             latest_imu = data;
             xSemaphoreGive(telemetry_mutex);
 
-            ESP_LOGI(
-                "MPU6050",
-                "Accel[g] X=%.2f Y=%.2f Z=%.2f | "
-                "Gyro[dps] X=%.2f Y=%.2f Z=%.2f | Temp=%.2f C",
-                (double)data.accel_x_g,
-                (double)data.accel_y_g,
-                (double)data.accel_z_g,
-                (double)data.gyro_x_dps,
-                (double)data.gyro_y_dps,
-                (double)data.gyro_z_dps,
-                (double)data.temperature_c
-            );
+            TickType_t now = xTaskGetTickCount();
+            if (now - last_log >= pdMS_TO_TICKS(IMU_LOG_INTERVAL_MS)) {
+                ESP_LOGI(
+                    "MPU6050",
+                    "Accel[g] X=%.2f Y=%.2f Z=%.2f | "
+                    "Gyro[dps] X=%.2f Y=%.2f Z=%.2f | Temp=%.2f C",
+                    (double)data.accel_x_g,
+                    (double)data.accel_y_g,
+                    (double)data.accel_z_g,
+                    (double)data.gyro_x_dps,
+                    (double)data.gyro_y_dps,
+                    (double)data.gyro_z_dps,
+                    (double)data.temperature_c
+                );
+                last_log = now;
+            }
         } else {
-            ESP_LOGE(
-                "MPU6050",
-                "Failed to read sensor: %s",
-                esp_err_to_name(result)
-            );
+            TickType_t now = xTaskGetTickCount();
+            if (now - last_log >= pdMS_TO_TICKS(IMU_LOG_INTERVAL_MS)) {
+                ESP_LOGE(
+                    "MPU6050",
+                    "Failed to read sensor: %s",
+                    esp_err_to_name(result)
+                );
+                last_log = now;
+            }
+            have_previous_data = false;
+            motion_samples = 0;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(IMU_SAMPLE_INTERVAL_MS));
     }
 }
 
@@ -320,6 +484,8 @@ static void touch_sensor_task(void *arg)
     int stable_state = gpio_get_level(TOUCH_GPIO);
     int candidate_state = stable_state;
     unsigned int consecutive_samples = 0;
+    TickType_t press_started = xTaskGetTickCount();
+    bool long_press_triggered = false;
 
     xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
     touch_active = (stable_state != 0);
@@ -348,6 +514,7 @@ static void touch_sensor_task(void *arg)
 
             xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
             touch_active = (stable_state != 0);
+            info_screen_active = false;
             xSemaphoreGive(telemetry_mutex);
 
             ESP_LOGI(
@@ -357,6 +524,12 @@ static void touch_sensor_task(void *arg)
             );
 
             if (stable_state != 0) {
+                press_started = xTaskGetTickCount();
+                long_press_triggered = false;
+            } else if (long_press_triggered) {
+                ESP_LOGI(TAG, "Released time and temperature screen");
+                long_press_triggered = false;
+            } else {
                 eye_theme_t next_theme;
                 if (app_config_cycle_theme(&next_theme) == ESP_OK) {
                     ESP_LOGI(
@@ -366,6 +539,16 @@ static void touch_sensor_task(void *arg)
                     );
                 }
             }
+        }
+
+        if (stable_state != 0 && !long_press_triggered &&
+            xTaskGetTickCount() - press_started >=
+                pdMS_TO_TICKS(TOUCH_HOLD_DURATION_MS)) {
+            long_press_triggered = true;
+            xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
+            info_screen_active = true;
+            xSemaphoreGive(telemetry_mutex);
+            ESP_LOGI(TAG, "Touch held; showing time and temperature");
         }
 
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -382,6 +565,23 @@ static void collect_telemetry(web_telemetry_t *out)
     out->imu = latest_imu;
     out->touched = touch_active;
     xSemaphoreGive(telemetry_mutex);
+}
+
+static void time_service_init(void)
+{
+    if (setenv("TZ", "ICT-7", 1) != 0) {
+        ESP_LOGE(TAG, "Failed to set the UTC+7 timezone");
+    }
+    tzset();
+
+    const esp_sntp_config_t config =
+        ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    esp_err_t result = esp_netif_sntp_init(&config);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "SNTP initialization failed: %s", esp_err_to_name(result));
+        return;
+    }
+    ESP_LOGI(TAG, "SNTP configured; clock will update when internet is available");
 }
 
 // ============================================================
@@ -416,7 +616,9 @@ void app_main(void)
 
     esp_err_t imu_result = imu_init(i2c_bus);
     if (imu_result == ESP_OK) {
+        xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
         imu_ready = true;
+        xSemaphoreGive(telemetry_mutex);
         ESP_LOGI(TAG, "MPU6050 initialized");
     } else {
         ESP_LOGE(
@@ -427,6 +629,7 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(wifi_manager_init());
+    time_service_init();
     ESP_ERROR_CHECK(web_server_start(collect_telemetry));
     ota_updater_mark_valid();
 
@@ -458,19 +661,17 @@ void app_main(void)
         abort();
     }
 
-    if (imu_ready) {
-        task_ret = xTaskCreate(
-            imu_read_task,
-            "imu_read",
-            3072,
-            NULL,
-            1,
-            NULL
-        );
-        if (task_ret != pdPASS) {
-            ESP_LOGE(TAG, "Failed to create MPU6050 task");
-            abort();
-        }
+    task_ret = xTaskCreate(
+        imu_read_task,
+        "imu_read",
+        3072,
+        NULL,
+        1,
+        NULL
+    );
+    if (task_ret != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create MPU6050 task");
+        abort();
     }
 
     task_ret = xTaskCreate(

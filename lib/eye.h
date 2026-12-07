@@ -81,4 +81,19 @@ esp_err_t eye_draw_themed_frame(
     bool blink
 );
 
+esp_err_t eye_draw_dizzy_frame(
+    uint8_t *framebuffer,
+    size_t framebuffer_size,
+    const eye_config_t *config,
+    size_t frame_index
+);
+
+esp_err_t eye_draw_info_frame(
+    uint8_t *framebuffer,
+    size_t framebuffer_size,
+    const char *time_text,
+    const char *temperature_text,
+    bool invert
+);
+
 #endif

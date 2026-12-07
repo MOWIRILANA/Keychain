@@ -6,7 +6,7 @@
 #define LEFT_EYE_CENTER_X 36
 #define RIGHT_EYE_CENTER_X 92
 #define EYE_CENTER_Y 32
-#define EYE_WIDTH_RADIUS 25
+#define EYE_WIDTH_RADIUS 23
 
 typedef struct {
     int pupil_offset_x;
@@ -14,6 +14,33 @@ typedef struct {
     bool blink;
     uint32_t delay_ms;
 } eye_animation_frame_t;
+
+typedef struct {
+    char character;
+    uint8_t columns[5];
+} text_glyph_t;
+
+static const text_glyph_t text_glyphs[] = {
+    {'0', {0x3E, 0x51, 0x49, 0x45, 0x3E}},
+    {'1', {0x00, 0x42, 0x7F, 0x40, 0x00}},
+    {'2', {0x42, 0x61, 0x51, 0x49, 0x46}},
+    {'3', {0x21, 0x41, 0x45, 0x4B, 0x31}},
+    {'4', {0x18, 0x14, 0x12, 0x7F, 0x10}},
+    {'5', {0x27, 0x45, 0x45, 0x45, 0x39}},
+    {'6', {0x3C, 0x4A, 0x49, 0x49, 0x30}},
+    {'7', {0x01, 0x71, 0x09, 0x05, 0x03}},
+    {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
+    {'9', {0x06, 0x49, 0x49, 0x29, 0x1E}},
+    {'C', {0x3E, 0x41, 0x41, 0x41, 0x22}},
+    {'E', {0x7F, 0x49, 0x49, 0x49, 0x41}},
+    {'M', {0x7F, 0x02, 0x04, 0x02, 0x7F}},
+    {'P', {0x7F, 0x09, 0x09, 0x09, 0x06}},
+    {'T', {0x01, 0x01, 0x7F, 0x01, 0x01}},
+    {':', {0x00, 0x00, 0x24, 0x00, 0x00}},
+    {'.', {0x00, 0x00, 0x60, 0x00, 0x00}},
+    {'-', {0x08, 0x08, 0x08, 0x08, 0x08}},
+    {' ', {0x00, 0x00, 0x00, 0x00, 0x00}},
+};
 
 static const eye_animation_frame_t animation_frames[] = {
     {0, 0, false, 1800},
@@ -117,6 +144,79 @@ static void draw_filled_rect(
     }
 }
 
+static void draw_line(
+    uint8_t *framebuffer,
+    int x0,
+    int y0,
+    int x1,
+    int y1,
+    bool color
+)
+{
+    int dx = x1 >= x0 ? x1 - x0 : x0 - x1;
+    int sx = x0 < x1 ? 1 : -1;
+    int dy = y1 >= y0 ? y0 - y1 : y1 - y0;
+    int sy = y0 < y1 ? 1 : -1;
+    int error = dx + dy;
+
+    while (true) {
+        draw_pixel(framebuffer, x0, y0, color);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+
+        int doubled_error = 2 * error;
+        if (doubled_error >= dy) {
+            error += dy;
+            x0 += sx;
+        }
+        if (doubled_error <= dx) {
+            error += dx;
+            y0 += sy;
+        }
+    }
+}
+
+static void draw_text(
+    uint8_t *framebuffer,
+    const char *text,
+    int x,
+    int y,
+    int scale
+)
+{
+    for (size_t i = 0; text[i] != '\0'; i++) {
+        const uint8_t *columns = NULL;
+        for (size_t glyph_index = 0;
+             glyph_index < sizeof(text_glyphs) / sizeof(text_glyphs[0]);
+             glyph_index++) {
+            if (text_glyphs[glyph_index].character == text[i]) {
+                columns = text_glyphs[glyph_index].columns;
+                break;
+            }
+        }
+
+        if (columns != NULL) {
+            for (int column = 0; column < 5; column++) {
+                for (int row = 0; row < 7; row++) {
+                    if ((columns[column] & (1U << row)) != 0U) {
+                        for (int dy = 0; dy < scale; dy++) {
+                            for (int dx = 0; dx < scale; dx++) {
+                                draw_pixel(
+                                    framebuffer,
+                                    x + (int)i * 6 * scale + column * scale + dx,
+                                    y + row * scale + dy,
+                                    true
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void draw_filled_ellipse(
     uint8_t *framebuffer,
     int center_x,
@@ -164,6 +264,51 @@ static void draw_filled_circle(
         radius,
         color
     );
+}
+
+static void draw_mouth(uint8_t *framebuffer, eye_theme_t theme)
+{
+    const int center_x = EYE_DISPLAY_WIDTH / 2;
+    const int mouth_y = 54;
+
+    switch (theme) {
+    case EYE_THEME_HAPPY:
+    case EYE_THEME_LOVE:
+        draw_line(framebuffer, center_x - 6, mouth_y - 2,
+                  center_x - 3, mouth_y + 1, true);
+        draw_line(framebuffer, center_x - 3, mouth_y + 1,
+                  center_x, mouth_y + 2, true);
+        draw_line(framebuffer, center_x, mouth_y + 2,
+                  center_x + 3, mouth_y + 1, true);
+        draw_line(framebuffer, center_x + 3, mouth_y + 1,
+                  center_x + 6, mouth_y - 2, true);
+        break;
+    case EYE_THEME_ANGRY:
+        draw_line(framebuffer, center_x - 6, mouth_y + 2,
+                  center_x - 3, mouth_y - 1, true);
+        draw_line(framebuffer, center_x - 3, mouth_y - 1,
+                  center_x, mouth_y - 2, true);
+        draw_line(framebuffer, center_x, mouth_y - 2,
+                  center_x + 3, mouth_y - 1, true);
+        draw_line(framebuffer, center_x + 3, mouth_y - 1,
+                  center_x + 6, mouth_y + 2, true);
+        break;
+    case EYE_THEME_SLEEPY:
+        draw_filled_ellipse(framebuffer, center_x, mouth_y, 3, 5, true);
+        draw_filled_ellipse(framebuffer, center_x, mouth_y, 1, 3, false);
+        break;
+    case EYE_THEME_WINK:
+        draw_line(framebuffer, center_x - 5, mouth_y + 1,
+                  center_x, mouth_y + 1, true);
+        draw_line(framebuffer, center_x, mouth_y + 1,
+                  center_x + 6, mouth_y - 2, true);
+        break;
+    case EYE_THEME_NORMAL:
+    default:
+        draw_line(framebuffer, center_x - 4, mouth_y,
+                  center_x + 4, mouth_y, true);
+        break;
+    }
 }
 
 static int edge_cross(int ax, int ay, int bx, int by, int px, int py)
@@ -583,7 +728,159 @@ esp_err_t eye_draw_themed_frame(
         false
     );
 
+    draw_mouth(framebuffer, config->theme);
+
     if (config->invert) {
+        for (size_t i = 0; i < EYE_FRAMEBUFFER_SIZE; i++) {
+            framebuffer[i] ^= 0xFFU;
+        }
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t eye_draw_dizzy_frame(
+    uint8_t *framebuffer,
+    size_t framebuffer_size,
+    const eye_config_t *config,
+    size_t frame_index
+)
+{
+    if (framebuffer == NULL || config == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (framebuffer_size < EYE_FRAMEBUFFER_SIZE) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    static const int8_t orbit_x[] = {0, 3, 4, 3, 0, -3, -4, -3};
+    static const int8_t orbit_y[] = {-4, -3, 0, 3, 4, 3, 0, -3};
+    static const int8_t sparkle_x[] = {0, 1, 2, 1, 0, -1, -2, -1};
+    static const int8_t sparkle_y[] = {-2, -1, 0, 1, 2, 1, 0, -1};
+    size_t phase = frame_index % (sizeof(orbit_x) / sizeof(orbit_x[0]));
+    int eye_height = clamp_int(
+        config->eye_height,
+        EYE_HEIGHT_MIN,
+        EYE_HEIGHT_MAX
+    );
+
+    memset(framebuffer, 0, EYE_FRAMEBUFFER_SIZE);
+    const int eye_centers[] = {LEFT_EYE_CENTER_X, RIGHT_EYE_CENTER_X};
+    for (size_t i = 0; i < sizeof(eye_centers) / sizeof(eye_centers[0]); i++) {
+        int center_x = eye_centers[i];
+        int center_y = EYE_CENTER_Y;
+        draw_filled_ellipse(
+            framebuffer,
+            center_x,
+            center_y,
+            EYE_WIDTH_RADIUS,
+            eye_height,
+            true
+        );
+        draw_filled_circle(
+            framebuffer,
+            center_x,
+            center_y,
+            8,
+            false
+        );
+        draw_filled_circle(
+            framebuffer,
+            center_x + orbit_x[phase],
+            center_y + orbit_y[phase],
+            2,
+            true
+        );
+    }
+
+    int sparkle_center_x = 116 + sparkle_x[phase];
+    int sparkle_center_y = 8 + sparkle_y[phase];
+    draw_line(
+        framebuffer,
+        sparkle_center_x - 2,
+        sparkle_center_y,
+        sparkle_center_x + 2,
+        sparkle_center_y,
+        true
+    );
+    draw_line(
+        framebuffer,
+        sparkle_center_x,
+        sparkle_center_y - 2,
+        sparkle_center_x,
+        sparkle_center_y + 2,
+        true
+    );
+    if ((phase % 2U) == 0U) {
+        draw_line(
+            framebuffer,
+            sparkle_center_x - 1,
+            sparkle_center_y - 1,
+            sparkle_center_x + 1,
+            sparkle_center_y + 1,
+            true
+        );
+    } else {
+        draw_line(
+            framebuffer,
+            sparkle_center_x - 1,
+            sparkle_center_y + 1,
+            sparkle_center_x + 1,
+            sparkle_center_y - 1,
+            true
+        );
+    }
+    draw_pixel(framebuffer, sparkle_center_x - 5, sparkle_center_y + 3, true);
+    draw_pixel(framebuffer, sparkle_center_x - 7, sparkle_center_y + 4, true);
+
+    draw_filled_ellipse(framebuffer, EYE_DISPLAY_WIDTH / 2, 54, 4, 5, true);
+    draw_filled_ellipse(framebuffer, EYE_DISPLAY_WIDTH / 2, 54, 2, 3, false);
+
+    if (config->invert) {
+        for (size_t i = 0; i < EYE_FRAMEBUFFER_SIZE; i++) {
+            framebuffer[i] ^= 0xFFU;
+        }
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t eye_draw_info_frame(
+    uint8_t *framebuffer,
+    size_t framebuffer_size,
+    const char *time_text,
+    const char *temperature_text,
+    bool invert
+)
+{
+    if (framebuffer == NULL || time_text == NULL ||
+        temperature_text == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (framebuffer_size < EYE_FRAMEBUFFER_SIZE) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    memset(framebuffer, 0, EYE_FRAMEBUFFER_SIZE);
+
+    int time_width = ((int)strlen(time_text) * 6 - 1) * 2;
+    int temperature_width = (int)strlen(temperature_text) * 6 - 1;
+    draw_text(
+        framebuffer,
+        time_text,
+        (EYE_DISPLAY_WIDTH - time_width) / 2,
+        13,
+        2
+    );
+    draw_text(
+        framebuffer,
+        temperature_text,
+        (EYE_DISPLAY_WIDTH - temperature_width) / 2,
+        44,
+        1
+    );
+
+    if (invert) {
         for (size_t i = 0; i < EYE_FRAMEBUFFER_SIZE; i++) {
             framebuffer[i] ^= 0xFFU;
         }

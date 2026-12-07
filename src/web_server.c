@@ -13,13 +13,11 @@
 #include "../lib/eye.h"
 #include "../lib/ota_updater.h"
 #include "../lib/wifi_manager.h"
+#include "web_ui.h"
 
 #define JSON_BODY_MAX_LEN 512
 #define OTA_CHUNK_SIZE 2048
 #define MAX_SCAN_RESULTS 15
-
-extern const uint8_t web_ui_html_start[] asm("_binary_web_ui_html_start");
-extern const uint8_t web_ui_html_end[] asm("_binary_web_ui_html_end");
 
 static const char *TAG = "WEB_SRV";
 
@@ -173,13 +171,8 @@ static esp_err_t send_json(httpd_req_t *req, const char *status, const char *jso
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
-    size_t len = (size_t)(web_ui_html_end - web_ui_html_start);
-    if (len > 0 && web_ui_html_start[len - 1] == '\0') {
-        len--;
-    }
-
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, (const char *)web_ui_html_start, (ssize_t)len);
+    return httpd_resp_send(req, web_ui_html, (ssize_t)(sizeof(web_ui_html) - 1));
 }
 
 static esp_err_t status_get_handler(httpd_req_t *req)
@@ -214,7 +207,7 @@ static esp_err_t status_get_handler(httpd_req_t *req)
         "\"sta_connected\":%s,\"sta_connecting\":%s,\"sta_ssid\":\"%s\","
         "\"sta_ip\":\"%s\",\"rssi\":%d},"
         "\"hw\":{\"touched\":%s,\"imu_ready\":%s,\"ax\":%.2f,\"ay\":%.2f,"
-        "\"az\":%.2f,\"temp\":%.1f},"
+        "\"az\":%.2f,\"gx\":%.1f,\"gy\":%.1f,\"gz\":%.1f,\"temp\":%.1f},"
         "\"sys\":{\"partition\":\"%s\",\"free_heap\":%lu}}",
         (int)eye.theme,
         eye_theme_name(eye.theme),
@@ -235,6 +228,9 @@ static esp_err_t status_get_handler(httpd_req_t *req)
         (double)hw.imu.accel_x_g,
         (double)hw.imu.accel_y_g,
         (double)hw.imu.accel_z_g,
+        (double)hw.imu.gyro_x_dps,
+        (double)hw.imu.gyro_y_dps,
+        (double)hw.imu.gyro_z_dps,
         (double)hw.imu.temperature_c,
         part_label,
         (unsigned long)esp_get_free_heap_size()

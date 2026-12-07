@@ -8,6 +8,8 @@
 #include "esp_log.h"
 
 #define MPU6050_ADDRESS 0x68
+#define MPU6050_ADDRESS_ALT 0x69
+#define MPU6050_WHO_AM_I 0x68
 #define MPU6050_REG_ACCEL_XOUT_H 0x3B
 #define MPU6050_REG_GYRO_CONFIG 0x1B
 #define MPU6050_REG_ACCEL_CONFIG 0x1C
@@ -66,45 +68,63 @@ esp_err_t imu_init(i2c_master_bus_handle_t bus)
         return ESP_ERR_INVALID_STATE;
     }
 
-    const i2c_device_config_t device_config = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = MPU6050_ADDRESS,
-        .scl_speed_hz = 100000,
+    const uint8_t addresses[] = {
+        MPU6050_ADDRESS,
+        MPU6050_ADDRESS_ALT,
     };
+    esp_err_t last_result = ESP_ERR_NOT_FOUND;
 
-    i2c_master_dev_handle_t device = NULL;
-    esp_err_t result = i2c_master_bus_add_device(
-        bus,
-        &device_config,
-        &device
-    );
-    if (result != ESP_OK) {
-        return result;
-    }
+    for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+        const i2c_device_config_t device_config = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = addresses[i],
+            .scl_speed_hz = 100000,
+        };
 
-    uint8_t device_id = 0;
-    result = read_register(device, MPU6050_REG_WHO_AM_I, &device_id);
-    if (result == ESP_OK && device_id != MPU6050_ADDRESS) {
-        result = ESP_ERR_NOT_FOUND;
-    }
-    if (result == ESP_OK) {
-        result = write_register(device, MPU6050_REG_PWR_MGMT_1, 0x00);
-    }
-    if (result == ESP_OK) {
-        result = write_register(device, MPU6050_REG_ACCEL_CONFIG, 0x00);
-    }
-    if (result == ESP_OK) {
-        result = write_register(device, MPU6050_REG_GYRO_CONFIG, 0x00);
-    }
+        i2c_master_dev_handle_t device = NULL;
+        esp_err_t result = i2c_master_bus_add_device(
+            bus,
+            &device_config,
+            &device
+        );
+        if (result != ESP_OK) {
+            last_result = result;
+            continue;
+        }
 
-    if (result != ESP_OK) {
+        uint8_t device_id = 0;
+        result = read_register(device, MPU6050_REG_WHO_AM_I, &device_id);
+        if (result == ESP_OK && device_id != MPU6050_WHO_AM_I) {
+            ESP_LOGW(
+                "MPU6050",
+                "Unexpected WHO_AM_I 0x%02X at I2C address 0x%02X",
+                device_id,
+                addresses[i]
+            );
+            result = ESP_ERR_NOT_FOUND;
+        }
+        if (result == ESP_OK) {
+            result = write_register(device, MPU6050_REG_PWR_MGMT_1, 0x00);
+        }
+        if (result == ESP_OK) {
+            result = write_register(device, MPU6050_REG_ACCEL_CONFIG, 0x00);
+        }
+        if (result == ESP_OK) {
+            result = write_register(device, MPU6050_REG_GYRO_CONFIG, 0x00);
+        }
+
+        if (result == ESP_OK) {
+            imu_device = device;
+            ESP_LOGI("MPU6050", "Detected at I2C address 0x%02X", addresses[i]);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            return ESP_OK;
+        }
+
         remove_device(device);
-        return result;
+        last_result = result;
     }
 
-    imu_device = device;
-    vTaskDelay(pdMS_TO_TICKS(100));
-    return ESP_OK;
+    return last_result;
 }
 
 static int16_t combine_bytes(uint8_t high_byte, uint8_t low_byte)

@@ -10,6 +10,7 @@
 #define NVS_NAMESPACE "keychain"
 #define NVS_KEY_EYE "eye_cfg"
 #define NVS_KEY_WIFI "wifi_cfg"
+#define APP_LEGACY_DEFAULT_AP_SSID "Keychain-Setup"
 
 static SemaphoreHandle_t config_mutex;
 static eye_config_t current_eye;
@@ -86,7 +87,8 @@ static void load_from_nvs(void)
         loaded_wifi.ap_pass[APP_WIFI_PASS_MAX_LEN] = '\0';
         loaded_wifi.sta_ssid[APP_WIFI_SSID_MAX_LEN] = '\0';
         loaded_wifi.sta_pass[APP_WIFI_PASS_MAX_LEN] = '\0';
-        if (loaded_wifi.ap_ssid[0] == '\0') {
+        if (loaded_wifi.ap_ssid[0] == '\0' ||
+            strcmp(loaded_wifi.ap_ssid, APP_LEGACY_DEFAULT_AP_SSID) == 0) {
             strncpy(
                 loaded_wifi.ap_ssid,
                 APP_DEFAULT_AP_SSID,

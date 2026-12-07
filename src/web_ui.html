@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Keychain Studio</title>
+<title>Wii-TagV1</title>
 <style>
 :root{--bg:#0b101b;--card:#131b2e;--line:#24314f;--txt:#eaf0ff;--mut:#8fa0c7;--acc:#38bdf8;--ok:#22c55e;--err:#ef4444}
 *{box-sizing:border-box}
@@ -49,7 +49,7 @@ input[type=text],input[type=password],input[type=file]{width:100%;padding:10px;b
 <body>
 <div class="wrap">
   <header>
-    <h1>Keychain Studio</h1>
+    <h1>Wii-TagV1</h1>
     <span id="hdrPill" class="pill">Loading...</span>
   </header>
 
@@ -149,6 +149,23 @@ function setMsg(id,txt,cls=''){
   el.className='msg '+cls;
 }
 
+function drawMouth(ctx,fg,bg,theme){
+  ctx.strokeStyle=fg;ctx.fillStyle=fg;ctx.lineWidth=2;ctx.lineCap='round';
+  ctx.beginPath();
+  if(theme===1||theme===4){
+    ctx.moveTo(58,52);ctx.quadraticCurveTo(64,61,70,52);ctx.stroke();
+  }else if(theme===2){
+    ctx.moveTo(58,57);ctx.quadraticCurveTo(64,48,70,57);ctx.stroke();
+  }else if(theme===3){
+    ctx.ellipse(64,54,3,5,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle=bg;ctx.beginPath();ctx.ellipse(64,54,1,3,0,0,Math.PI*2);ctx.fill();
+  }else if(theme===5){
+    ctx.moveTo(59,55);ctx.lineTo(64,55);ctx.lineTo(70,52);ctx.stroke();
+  }else{
+    ctx.moveTo(60,54);ctx.lineTo(68,54);ctx.stroke();
+  }
+}
+
 function drawPreview(){
   const c=$('oled'),ctx=c.getContext('2d');
   const bg=state.invert?'#38bdf8':'#000000';
@@ -160,10 +177,10 @@ function drawPreview(){
   [36,92].forEach((cx,idx)=>{
     const left=idx===0;
     ctx.fillStyle=fg;
-    if(blink){ctx.beginPath();ctx.ellipse(cx,32,25,2,0,0,7);ctx.fill();return;}
+    if(blink){ctx.beginPath();ctx.ellipse(cx,32,23,2,0,0,7);ctx.fill();return;}
     if(state.theme===1||(state.theme===5&&!left)){
-      ctx.beginPath();ctx.ellipse(cx,36,25,h,0,Math.PI,0);ctx.fill();
-      ctx.fillStyle=bg;ctx.beginPath();ctx.ellipse(cx,40,21,h-2,0,Math.PI,0);ctx.fill();
+      ctx.beginPath();ctx.ellipse(cx,36,23,h,0,Math.PI,0);ctx.fill();
+      ctx.fillStyle=bg;ctx.beginPath();ctx.ellipse(cx,40,19,h-2,0,Math.PI,0);ctx.fill();
       return;
     }
     if(state.theme===4){
@@ -175,19 +192,20 @@ function drawPreview(){
       ctx.fillStyle=bg;ctx.beginPath();ctx.arc(cx-r/2-2,30-r/2,2,0,7);ctx.fill();
       return;
     }
-    ctx.beginPath();ctx.ellipse(cx,32,25,h,0,0,7);ctx.fill();
+    ctx.beginPath();ctx.ellipse(cx,32,23,h,0,0,7);ctx.fill();
     ctx.fillStyle=bg;ctx.beginPath();ctx.arc(cx+px,32+(state.theme===3?4:0),state.theme===2?5:7,0,7);ctx.fill();
     ctx.fillStyle=fg;ctx.beginPath();ctx.arc(cx+px-2,29+(state.theme===3?4:0),2,0,7);ctx.fill();
     if(state.theme===2){
       ctx.fillStyle=bg;ctx.beginPath();
-      if(left){ctx.moveTo(cx-4,31-h);ctx.lineTo(cx+27,31-h);ctx.lineTo(cx+27,31-h/2+2);}
-      else{ctx.moveTo(cx-27,31-h);ctx.lineTo(cx+4,31-h);ctx.lineTo(cx-27,31-h/2+2);}
+      if(left){ctx.moveTo(cx-4,31-h);ctx.lineTo(cx+25,31-h);ctx.lineTo(cx+25,31-h/2+2);}
+      else{ctx.moveTo(cx-25,31-h);ctx.lineTo(cx+4,31-h);ctx.lineTo(cx-25,31-h/2+2);}
       ctx.fill();
     }else if(state.theme===3){
       ctx.fillStyle=bg;ctx.fillRect(cx-26,0,52,30);
       ctx.fillStyle=fg;ctx.fillRect(cx-23,30,46,2);
     }
   });
+  drawMouth(ctx,fg,bg,state.theme);
   requestAnimationFrame(drawPreview);
 }
 
@@ -225,7 +243,7 @@ async function loadStatus(){
       `<span>Running Partition</span><strong>${d.sys.partition}</strong>`+
       `<span>Free Heap</span><strong>${Math.round(d.sys.free_heap/1024)} KB</strong>`+
       `<span>Touch Sensor</span><strong>${d.hw.touched?'Touched':'Released'}</strong>`+
-      `<span>MPU6050 IMU</span><strong>${d.hw.imu_ready?(`X:${d.hw.ax.toFixed(2)} Y:${d.hw.ay.toFixed(2)} Z:${d.hw.az.toFixed(2)} g (${d.hw.temp.toFixed(1)} C)`):'Not detected'}</strong>`;
+      `<span>MPU6050 IMU</span><strong>${d.hw.imu_ready?(`Accel ${d.hw.ax.toFixed(2)}, ${d.hw.ay.toFixed(2)}, ${d.hw.az.toFixed(2)} g | Gyro ${d.hw.gx.toFixed(0)}, ${d.hw.gy.toFixed(0)}, ${d.hw.gz.toFixed(0)} dps | ${d.hw.temp.toFixed(1)} C`):'Not detected (retrying)'}</strong>`;
   }catch(e){}
 }
 

@@ -9,7 +9,7 @@
 
 #define APP_WIFI_SSID_MAX_LEN 32
 #define APP_WIFI_PASS_MAX_LEN 64
-#define APP_DEFAULT_AP_SSID "Keychain-Setup"
+#define APP_DEFAULT_AP_SSID "Wii-TagV1"
 
 typedef struct {
     char ap_ssid[APP_WIFI_SSID_MAX_LEN + 1];
