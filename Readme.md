@@ -2,6 +2,8 @@
 
 ## Hardware pinout
 
+![Schematic](Schematic.jpeg)
+
 Firmware target: ESP32-C3 Super Mini. The OLED and MPU6050 share one I²C bus.
 
 | Device | Device pin | ESP32-C3 pin | Notes |
