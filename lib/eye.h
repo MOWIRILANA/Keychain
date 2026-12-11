@@ -92,6 +92,8 @@ esp_err_t eye_draw_info_frame(
     uint8_t *framebuffer,
     size_t framebuffer_size,
     const char *time_text,
+    const char *battery_text,
+    const char *uptime_text,
     const char *temperature_text,
     bool invert
 );

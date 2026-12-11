@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "lwip/inet.h"
 
 #define WIFI_MAX_RETRY 5
 
@@ -23,6 +24,26 @@ static bool sta_connecting;
 static bool scan_in_progress;
 static uint8_t retry_count;
 static char sta_ip_str[16];
+
+static esp_err_t configure_ap_ip(void)
+{
+    esp_err_t err = esp_netif_dhcps_stop(ap_netif);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    esp_netif_ip_info_t ip_info = {0};
+    IP4_ADDR(&ip_info.ip, 192, 168, 77, 1);
+    IP4_ADDR(&ip_info.gw, 192, 168, 77, 1);
+    IP4_ADDR(&ip_info.netmask, 255, 255, 255, 0);
+
+    err = esp_netif_set_ip_info(ap_netif, &ip_info);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    return esp_netif_dhcps_start(ap_netif);
+}
 
 static void format_ip(esp_ip4_addr_t ip, char *buf, size_t len)
 {
@@ -102,17 +123,15 @@ static esp_err_t configure_ap_and_sta(const wifi_credentials_t *creds)
     ap_config.ap.ssid_len = (uint8_t)strlen(creds->ap_ssid);
     ap_config.ap.channel = 1;
     ap_config.ap.max_connection = 4;
-
-    if (creds->ap_pass[0] != '\0' && strlen(creds->ap_pass) >= 8) {
-        strncpy(
-            (char *)ap_config.ap.password,
-            creds->ap_pass,
-            sizeof(ap_config.ap.password)
-        );
-        ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    } else {
-        ap_config.ap.authmode = WIFI_AUTH_OPEN;
-    }
+    const char *ap_password = strlen(creds->ap_pass) >= 8
+        ? creds->ap_pass
+        : APP_DEFAULT_AP_PASSWORD;
+    strncpy(
+        (char *)ap_config.ap.password,
+        ap_password,
+        sizeof(ap_config.ap.password)
+    );
+    ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
 
     esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
     if (err != ESP_OK) {
@@ -159,6 +178,11 @@ esp_err_t wifi_manager_init(void)
     sta_netif = esp_netif_create_default_wifi_sta();
     if (ap_netif == NULL || sta_netif == NULL) {
         return ESP_FAIL;
+    }
+
+    err = configure_ap_ip();
+    if (err != ESP_OK) {
+        return err;
     }
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -209,7 +233,12 @@ esp_err_t wifi_manager_init(void)
         return err;
     }
 
-    ESP_LOGI(TAG, "SoftAP ready: SSID=%s, IP=192.168.4.1", creds.ap_ssid);
+    ESP_LOGI(
+        TAG,
+        "SoftAP ready: SSID=%s, security=WPA2-PSK, IP=%s",
+        creds.ap_ssid,
+        WIFI_MANAGER_AP_IP_ADDRESS
+    );
     return ESP_OK;
 }
 
@@ -272,7 +301,11 @@ void wifi_manager_get_status(wifi_manager_status_t *out)
     if (ap_netif != NULL && esp_netif_get_ip_info(ap_netif, &ap_info) == ESP_OK) {
         format_ip(ap_info.ip, out->ap_ip, sizeof(out->ap_ip));
     } else {
-        strncpy(out->ap_ip, "192.168.4.1", sizeof(out->ap_ip) - 1);
+        strncpy(
+            out->ap_ip,
+            WIFI_MANAGER_AP_IP_ADDRESS,
+            sizeof(out->ap_ip) - 1
+        );
     }
 
     xSemaphoreTake(wifi_mutex, portMAX_DELAY);

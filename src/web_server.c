@@ -8,6 +8,7 @@
 
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "../lib/app_config.h"
 #include "../lib/eye.h"
@@ -23,6 +24,8 @@ static const char *TAG = "WEB_SRV";
 
 static httpd_handle_t server_handle;
 static web_telemetry_cb_t get_telemetry;
+static web_speaker_test_cb_t request_speaker_test;
+static web_speaker_stop_cb_t request_speaker_test_stop;
 
 static void json_append_escaped(
     char *dst,
@@ -172,6 +175,7 @@ static esp_err_t send_json(httpd_req_t *req, const char *status, const char *jso
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, web_ui_html, (ssize_t)(sizeof(web_ui_html) - 1));
 }
 
@@ -197,24 +201,29 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     json_append_escaped(ap_ssid_esc, sizeof(ap_ssid_esc), &pos_ap, wifi.ap_ssid);
     json_append_escaped(sta_ssid_esc, sizeof(sta_ssid_esc), &pos_sta, wifi.sta_ssid);
 
-    char resp[768];
+    char resp[1024];
     snprintf(
         resp,
         sizeof(resp),
         "{\"eye\":{\"theme\":%d,\"theme_name\":\"%s\",\"speed_pct\":%u,"
         "\"eye_height\":%u,\"auto_blink\":%s,\"invert\":%s},"
+        "\"speaker\":{\"volume\":%u},"
+        "\"battery\":{\"valid\":%s,\"voltage_mv\":%lu},"
         "\"wifi\":{\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\",\"sta_enabled\":%s,"
         "\"sta_connected\":%s,\"sta_connecting\":%s,\"sta_ssid\":\"%s\","
         "\"sta_ip\":\"%s\",\"rssi\":%d},"
         "\"hw\":{\"touched\":%s,\"imu_ready\":%s,\"ax\":%.2f,\"ay\":%.2f,"
         "\"az\":%.2f,\"gx\":%.1f,\"gy\":%.1f,\"gz\":%.1f,\"temp\":%.1f},"
-        "\"sys\":{\"partition\":\"%s\",\"free_heap\":%lu}}",
+        "\"sys\":{\"partition\":\"%s\",\"free_heap\":%lu,\"uptime_sec\":%llu}}",
         (int)eye.theme,
         eye_theme_name(eye.theme),
         (unsigned int)eye.speed_pct,
         (unsigned int)eye.eye_height,
         eye.auto_blink ? "true" : "false",
         eye.invert ? "true" : "false",
+        (unsigned int)app_config_get_speaker_volume(),
+        hw.battery_voltage_valid ? "true" : "false",
+        (unsigned long)hw.battery_voltage_mv,
         ap_ssid_esc,
         wifi.ap_ip,
         wifi.sta_enabled ? "true" : "false",
@@ -233,10 +242,159 @@ static esp_err_t status_get_handler(httpd_req_t *req)
         (double)hw.imu.gyro_z_dps,
         (double)hw.imu.temperature_c,
         part_label,
-        (unsigned long)esp_get_free_heap_size()
+        (unsigned long)esp_get_free_heap_size(),
+        (unsigned long long)(esp_timer_get_time() / 1000000LL)
     );
 
     return send_json(req, HTTPD_200, resp);
+}
+
+static esp_err_t speaker_test_post_handler(httpd_req_t *req)
+{
+    if (request_speaker_test == NULL) {
+        return send_json(
+            req,
+            "503 Service Unavailable",
+            "{\"ok\":false,\"error\":\"Speaker test unavailable\"}"
+        );
+    }
+
+    uint16_t volume_percent = app_config_get_speaker_volume();
+    if (req->content_len > 0) {
+        char body[JSON_BODY_MAX_LEN];
+        int requested_volume = 0;
+        if (read_json_body(req, body, sizeof(body)) != ESP_OK ||
+            !json_get_int(body, "volume", &requested_volume) ||
+            requested_volume < APP_SPEAKER_VOLUME_MIN ||
+            requested_volume > APP_SPEAKER_VOLUME_MAX) {
+            return send_json(
+                req,
+                HTTPD_400,
+                "{\"ok\":false,\"error\":\"Volume must be between 50 and 300\"}"
+            );
+        }
+
+        esp_err_t save_err =
+            app_config_set_speaker_volume((uint16_t)requested_volume);
+        if (save_err != ESP_OK) {
+            ESP_LOGE(
+                TAG,
+                "Failed to save speaker volume: %s",
+                esp_err_to_name(save_err)
+            );
+            return send_json(
+                req,
+                HTTPD_500,
+                "{\"ok\":false,\"error\":\"Failed to save speaker volume\"}"
+            );
+        }
+        volume_percent = (uint16_t)requested_volume;
+    }
+
+    esp_err_t err = request_speaker_test();
+    if (err == ESP_ERR_INVALID_STATE) {
+        return send_json(
+            req,
+            "409 Conflict",
+            "{\"ok\":false,\"error\":\"Speaker is busy; try again shortly\"}"
+        );
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to queue speaker test: %s", esp_err_to_name(err));
+        return send_json(
+            req,
+            HTTPD_500,
+            "{\"ok\":false,\"error\":\"Failed to queue speaker test\"}"
+        );
+    }
+
+    char resp[64];
+    snprintf(
+        resp,
+        sizeof(resp),
+        "{\"ok\":true,\"queued\":true,\"volume\":%u}",
+        (unsigned int)volume_percent
+    );
+    return send_json(req, HTTPD_200, resp);
+}
+
+static esp_err_t speaker_volume_post_handler(httpd_req_t *req)
+{
+    char body[JSON_BODY_MAX_LEN];
+    int volume_percent = 0;
+    if (read_json_body(req, body, sizeof(body)) != ESP_OK ||
+        !json_get_int(body, "volume", &volume_percent) ||
+        volume_percent < APP_SPEAKER_VOLUME_MIN ||
+        volume_percent > APP_SPEAKER_VOLUME_MAX) {
+        return send_json(
+            req,
+            HTTPD_400,
+            "{\"ok\":false,\"error\":\"Volume must be between 50 and 300\"}"
+        );
+    }
+
+    esp_err_t err = app_config_set_speaker_volume((uint16_t)volume_percent);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to save speaker volume: %s", esp_err_to_name(err));
+        return send_json(
+            req,
+            HTTPD_500,
+            "{\"ok\":false,\"error\":\"Failed to save speaker volume\"}"
+        );
+    }
+
+    ESP_LOGI(TAG, "Speaker volume saved: %d%%", volume_percent);
+    return send_json(req, HTTPD_200, "{\"ok\":true}");
+}
+
+static esp_err_t speaker_volume_live_post_handler(httpd_req_t *req)
+{
+    char body[JSON_BODY_MAX_LEN];
+    int volume_percent = 0;
+    if (read_json_body(req, body, sizeof(body)) != ESP_OK ||
+        !json_get_int(body, "volume", &volume_percent) ||
+        volume_percent < APP_SPEAKER_VOLUME_MIN ||
+        volume_percent > APP_SPEAKER_VOLUME_MAX) {
+        return send_json(
+            req,
+            HTTPD_400,
+            "{\"ok\":false,\"error\":\"Volume must be between 50 and 300\"}"
+        );
+    }
+
+    esp_err_t err = app_config_set_speaker_volume_runtime((uint16_t)volume_percent);
+    if (err != ESP_OK) {
+        return send_json(
+            req,
+            HTTPD_400,
+            "{\"ok\":false,\"error\":\"Invalid speaker volume\"}"
+        );
+    }
+
+    return send_json(req, HTTPD_200, "{\"ok\":true}");
+}
+
+static esp_err_t speaker_test_stop_post_handler(httpd_req_t *req)
+{
+    if (request_speaker_test_stop == NULL) {
+        return send_json(
+            req,
+            "503 Service Unavailable",
+            "{\"ok\":false,\"error\":\"Speaker stop unavailable\"}"
+        );
+    }
+
+    esp_err_t err = request_speaker_test_stop();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to queue speaker stop: %s", esp_err_to_name(err));
+        return send_json(
+            req,
+            HTTPD_500,
+            "{\"ok\":false,\"error\":\"Failed to stop speaker test\"}"
+        );
+    }
+
+    return send_json(req, HTTPD_200, "{\"ok\":true}");
 }
 
 static esp_err_t theme_post_handler(httpd_req_t *req)
@@ -474,17 +632,23 @@ static esp_err_t ota_post_handler(httpd_req_t *req)
     return resp_err;
 }
 
-esp_err_t web_server_start(web_telemetry_cb_t telemetry_cb)
+esp_err_t web_server_start(
+    web_telemetry_cb_t telemetry_cb,
+    web_speaker_test_cb_t speaker_test_cb,
+    web_speaker_stop_cb_t speaker_stop_cb
+)
 {
     if (server_handle != NULL) {
         return ESP_OK;
     }
 
     get_telemetry = telemetry_cb;
+    request_speaker_test = speaker_test_cb;
+    request_speaker_test_stop = speaker_stop_cb;
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 10;
     config.recv_wait_timeout = 10;
     config.send_wait_timeout = 10;
 
@@ -496,6 +660,10 @@ esp_err_t web_server_start(web_telemetry_cb_t telemetry_cb)
     const httpd_uri_t uris[] = {
         {.uri = "/", .method = HTTP_GET, .handler = root_get_handler},
         {.uri = "/api/status", .method = HTTP_GET, .handler = status_get_handler},
+        {.uri = "/api/speaker/test", .method = HTTP_POST, .handler = speaker_test_post_handler},
+        {.uri = "/api/speaker/volume", .method = HTTP_POST, .handler = speaker_volume_post_handler},
+        {.uri = "/api/speaker/volume/live", .method = HTTP_POST, .handler = speaker_volume_live_post_handler},
+        {.uri = "/api/speaker/stop", .method = HTTP_POST, .handler = speaker_test_stop_post_handler},
         {.uri = "/api/theme", .method = HTTP_POST, .handler = theme_post_handler},
         {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = wifi_scan_get_handler},
         {.uri = "/api/wifi/config", .method = HTTP_POST, .handler = wifi_config_post_handler},

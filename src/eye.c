@@ -31,11 +31,18 @@ static const text_glyph_t text_glyphs[] = {
     {'7', {0x01, 0x71, 0x09, 0x05, 0x03}},
     {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
     {'9', {0x06, 0x49, 0x49, 0x29, 0x1E}},
+    {'A', {0x7E, 0x11, 0x11, 0x11, 0x7E}},
+    {'B', {0x7F, 0x49, 0x49, 0x49, 0x36}},
     {'C', {0x3E, 0x41, 0x41, 0x41, 0x22}},
+    {'D', {0x7F, 0x41, 0x41, 0x22, 0x1C}},
     {'E', {0x7F, 0x49, 0x49, 0x49, 0x41}},
+    {'H', {0x7F, 0x08, 0x08, 0x08, 0x7F}},
     {'M', {0x7F, 0x02, 0x04, 0x02, 0x7F}},
     {'P', {0x7F, 0x09, 0x09, 0x09, 0x06}},
+    {'S', {0x26, 0x49, 0x49, 0x49, 0x32}},
     {'T', {0x01, 0x01, 0x7F, 0x01, 0x01}},
+    {'U', {0x3F, 0x40, 0x40, 0x40, 0x3F}},
+    {'V', {0x1F, 0x20, 0x40, 0x20, 0x1F}},
     {':', {0x00, 0x00, 0x24, 0x00, 0x00}},
     {'.', {0x00, 0x00, 0x60, 0x00, 0x00}},
     {'-', {0x08, 0x08, 0x08, 0x08, 0x08}},
@@ -849,11 +856,14 @@ esp_err_t eye_draw_info_frame(
     uint8_t *framebuffer,
     size_t framebuffer_size,
     const char *time_text,
+    const char *battery_text,
+    const char *uptime_text,
     const char *temperature_text,
     bool invert
 )
 {
     if (framebuffer == NULL || time_text == NULL ||
+        battery_text == NULL || uptime_text == NULL ||
         temperature_text == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -864,19 +874,35 @@ esp_err_t eye_draw_info_frame(
     memset(framebuffer, 0, EYE_FRAMEBUFFER_SIZE);
 
     int time_width = ((int)strlen(time_text) * 6 - 1) * 2;
+    int battery_width = (int)strlen(battery_text) * 6 - 1;
+    int uptime_width = (int)strlen(uptime_text) * 6 - 1;
     int temperature_width = (int)strlen(temperature_text) * 6 - 1;
     draw_text(
         framebuffer,
         time_text,
         (EYE_DISPLAY_WIDTH - time_width) / 2,
-        13,
+        0,
         2
+    );
+    draw_text(
+        framebuffer,
+        battery_text,
+        (EYE_DISPLAY_WIDTH - battery_width) / 2,
+        19,
+        1
+    );
+    draw_text(
+        framebuffer,
+        uptime_text,
+        (EYE_DISPLAY_WIDTH - uptime_width) / 2,
+        31,
+        1
     );
     draw_text(
         framebuffer,
         temperature_text,
         (EYE_DISPLAY_WIDTH - temperature_width) / 2,
-        44,
+        43,
         1
     );
 

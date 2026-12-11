@@ -101,6 +101,13 @@ input[type=text],input[type=password],input[type=file]{width:100%;padding:10px;b
   </section>
 
   <section id="tab-ota" class="panel">
+    <div class="row">
+      <label>Speaker Volume <strong id="speakerVolumeVal">150%</strong></label>
+      <input id="speakerVolume" type="range" min="50" max="300" step="10" value="150">
+      <div id="speakerVolumeMsg" class="msg"></div>
+    </div>
+    <button id="speakerTestBtn" class="btn sec" type="button" aria-label="Start speaker beep test">Test Speaker</button>
+    <div id="speakerMsg" class="msg"></div>
     <div class="kv" id="infoKv"></div>
     <div class="row">
       <label>Firmware Binary (.bin)</label>
@@ -122,6 +129,8 @@ const THEMES=[
   {id:5,name:"wink",label:"Wink",ico:"😉"}
 ];
 let state={theme:0,speed_pct:100,eye_height:18,auto_blink:true,invert:false};
+let speakerTestActive=false;
+let speakerVolumeTimer;
 const $=id=>document.getElementById(id);
 
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{
@@ -147,6 +156,19 @@ function setMsg(id,txt,cls=''){
   const el=$(id);
   el.textContent=txt;
   el.className='msg '+cls;
+}
+
+function formatUptime(totalSeconds){
+  const days=Math.floor(totalSeconds/86400);
+  const hours=Math.floor((totalSeconds%86400)/3600);
+  const minutes=Math.floor((totalSeconds%3600)/60);
+  const seconds=totalSeconds%60;
+  const parts=[];
+  if(days) parts.push(days+'d');
+  if(hours||days) parts.push(hours+'h');
+  if(minutes||hours||days) parts.push(minutes+'m');
+  parts.push(seconds+'s');
+  return parts.join(' ');
 }
 
 function drawMouth(ctx,fg,bg,theme){
@@ -231,16 +253,25 @@ async function loadStatus(){
     $('spd').value=state.speed_pct;$('spdVal').textContent=state.speed_pct+'%';
     $('hgt').value=state.eye_height;$('hgtVal').textContent=state.eye_height;
     $('blink').checked=state.auto_blink;$('inv').checked=state.invert;
+    if(document.activeElement!==$('speakerVolume')){
+      $('speakerVolume').value=d.speaker.volume;
+      $('speakerVolumeVal').textContent=d.speaker.volume+'%';
+    }
     if(!$('ssid').value) $('ssid').value=d.wifi.sta_ssid||'';
     $('staEn').checked=d.wifi.sta_enabled;
     $('hdrPill').textContent='Theme: '+(THEMES[state.theme]?.label||d.eye.theme_name);
     renderThemeButtons();
+    const batteryVoltage=d.battery.valid
+      ?(d.battery.voltage_mv/1000).toFixed(2)+' V'
+      :'Unavailable; check ADC divider';
     $('wifiKv').innerHTML=
       `<span>Hotspot (SoftAP)</span><strong>${d.wifi.ap_ssid} (${d.wifi.ap_ip})</strong>`+
       `<span>Router (STA)</span><strong>${d.wifi.sta_connected?('Connected: '+d.wifi.sta_ip+' ('+d.wifi.rssi+' dBm)'):(d.wifi.sta_connecting?'Connecting...':'Disconnected')}</strong>`+
       `<span>Saved SSID</span><strong>${d.wifi.sta_ssid||'(none)'}</strong>`;
     $('infoKv').innerHTML=
       `<span>Running Partition</span><strong>${d.sys.partition}</strong>`+
+      `<span>Uptime</span><strong>${formatUptime(d.sys.uptime_sec)} (since boot)</strong>`+
+      `<span>Battery Voltage</span><strong>${batteryVoltage}</strong>`+
       `<span>Free Heap</span><strong>${Math.round(d.sys.free_heap/1024)} KB</strong>`+
       `<span>Touch Sensor</span><strong>${d.hw.touched?'Touched':'Released'}</strong>`+
       `<span>MPU6050 IMU</span><strong>${d.hw.imu_ready?(`Accel ${d.hw.ax.toFixed(2)}, ${d.hw.ay.toFixed(2)}, ${d.hw.az.toFixed(2)} g | Gyro ${d.hw.gx.toFixed(0)}, ${d.hw.gy.toFixed(0)}, ${d.hw.gz.toFixed(0)} dps | ${d.hw.temp.toFixed(1)} C`):'Not detected (retrying)'}</strong>`;
@@ -252,6 +283,40 @@ $('hgt').oninput=()=>$('hgtVal').textContent=$('hgt').value;
 $('saveTheme').onclick=pushTheme;
 $('blink').onchange=pushTheme;
 $('inv').onchange=pushTheme;
+
+$('speakerVolume').oninput=()=>{
+  const volume=+$('speakerVolume').value;
+  $('speakerVolumeVal').textContent=volume+'%';
+  if(speakerTestActive){
+    clearTimeout(speakerVolumeTimer);
+    speakerVolumeTimer=setTimeout(async()=>{
+      try{
+        const r=await fetch('/api/speaker/volume/live',{
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({volume})
+        });
+        const j=await r.json();
+        if(!r.ok||!j.ok) throw new Error(j.error||'Failed to adjust volume');
+      }catch(e){setMsg('speakerVolumeMsg',e.message,'err');}
+    },80);
+  }
+};
+$('speakerVolume').onchange=async()=>{
+  clearTimeout(speakerVolumeTimer);
+  const volume=+$('speakerVolume').value;
+  setMsg('speakerVolumeMsg','Saving volume...');
+  try{
+    const r=await fetch('/api/speaker/volume',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({volume})
+    });
+    const j=await r.json();
+    if(!r.ok||!j.ok) throw new Error(j.error||'Failed to save volume');
+    setMsg('speakerVolumeMsg','Volume saved.','ok');
+  }catch(e){setMsg('speakerVolumeMsg',e.message,'err');}
+};
 
 $('scanBtn').onclick=async()=>{
   setMsg('wifiMsg','Scanning nearby networks...');
@@ -281,6 +346,39 @@ $('saveWifi').onclick=async()=>{
     setMsg('wifiMsg','Saved! Checking router connection...','ok');
     setTimeout(loadStatus,2500);setTimeout(loadStatus,5500);
   }catch(e){setMsg('wifiMsg',e.message,'err');}
+};
+
+$('speakerTestBtn').onclick=async()=>{
+  const btn=$('speakerTestBtn');
+  btn.disabled=true;
+  const stopping=speakerTestActive;
+  setMsg('speakerMsg',stopping?'Stopping test beep...':'Starting test beep...');
+  try{
+    const volume=+$('speakerVolume').value;
+    const r=stopping
+      ?await fetch('/api/speaker/stop',{method:'POST'})
+      :await fetch('/api/speaker/test',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({volume})
+      });
+    const j=await r.json();
+    if(!r.ok||!j.ok) throw new Error(j.error||'Speaker test failed');
+    speakerTestActive=!stopping;
+    btn.textContent=speakerTestActive?'Stop Test Beep':'Test Speaker';
+    btn.setAttribute('aria-label',speakerTestActive?'Stop speaker beep test':'Start speaker beep test');
+    setMsg(
+      'speakerMsg',
+      speakerTestActive
+        ?`Beep playing at ${j.volume}%. Adjust the slider live; it stops automatically after 30 seconds.`
+        :'Test beep stopped.',
+      'ok'
+    );
+  }catch(e){
+    setMsg('speakerMsg',e.message,'err');
+  }finally{
+    btn.disabled=false;
+  }
 };
 
 $('otaBtn').onclick=()=>{

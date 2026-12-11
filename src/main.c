@@ -6,15 +6,20 @@
 #include <time.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
+#include "esp_timer.h"
 
 #include "../lib/app_config.h"
 #include "../lib/eye.h"
@@ -22,6 +27,7 @@
 #include "../lib/ota_updater.h"
 #include "../lib/web_server.h"
 #include "../lib/wifi_manager.h"
+#include "speaker.h"
 
 // ============================================================
 // CONFIGURATION
@@ -41,6 +47,18 @@
 #define TOUCH_GPIO       GPIO_NUM_3
 #define TOUCH_DEBOUNCE_SAMPLES 3
 #define TOUCH_HOLD_DURATION_MS 800
+#define BATTERY_ADC_CHANNEL ADC_CHANNEL_1
+#define BATTERY_ADC_SAMPLE_COUNT 16
+#define BATTERY_ADC_RAW_MAX 4095
+#define BATTERY_ADC_NOMINAL_FULL_SCALE_MV 2500
+#define BATTERY_DIVIDER_MULTIPLIER 2
+#define BATTERY_VOLTAGE_MIN_MV 2000
+#define BATTERY_VOLTAGE_MAX_MV 4500
+#define BATTERY_LOG_INTERVAL_MS 30000
+#define BATTERY_LOW_WARNING_MV 3500
+#define BATTERY_CRITICAL_MV 3300
+#define BATTERY_WARNING_RESET_HYSTERESIS_MV 150
+#define BATTERY_ALERT_REPEAT_MS 300000
 
 static const char *TAG = "ESP32_EYE";
 
@@ -52,7 +70,22 @@ static i2c_master_bus_handle_t i2c_bus;
 static i2c_master_dev_handle_t oled_dev;
 static uint8_t framebuffer[EYE_FRAMEBUFFER_SIZE];
 
+typedef enum {
+    SPEAKER_COMMAND_START_TEST,
+    SPEAKER_COMMAND_STOP_TEST,
+    SPEAKER_COMMAND_BATTERY_ALERT,
+} speaker_command_type_t;
+
+typedef struct {
+    speaker_command_type_t type;
+} speaker_command_t;
+
 static SemaphoreHandle_t telemetry_mutex;
+static QueueHandle_t speaker_request_queue;
+static adc_oneshot_unit_handle_t battery_adc_unit;
+static adc_cali_handle_t battery_adc_cali;
+static bool battery_adc_ready;
+static bool battery_adc_calibrated;
 static bool imu_ready;
 static imu_data_t latest_imu;
 static bool touch_active;
@@ -212,6 +245,7 @@ static bool eye_config_equal(const eye_config_t *a, const eye_config_t *b)
 
 static bool dizzy_reaction_active(void);
 static bool is_info_screen_active(void);
+static esp_err_t battery_adc_read_mv(uint32_t *battery_voltage_mv);
 
 static void wait_frame_or_config_change(
     uint32_t delay_ms,
@@ -254,17 +288,55 @@ static bool dizzy_reaction_active(void)
     return active;
 }
 
-static void draw_time_and_temperature(const eye_config_t *config)
+static void draw_info_screen(const eye_config_t *config)
 {
-    char time_text[6] = "--:--";
+    char time_text[9] = "--:--:--";
+    char battery_text[16] = "BAT --.--V";
+    char uptime_text[24];
     char temperature_text[20] = "TEMP --.-C";
     time_t now = time(NULL);
 
     if (now >= (time_t)1704067200) {
         struct tm local_time;
         if (localtime_r(&now, &local_time) != NULL) {
-            strftime(time_text, sizeof(time_text), "%H:%M", &local_time);
+            strftime(time_text, sizeof(time_text), "%H:%M:%S", &local_time);
         }
+    }
+
+    uint32_t battery_voltage_mv = 0;
+    if (battery_adc_read_mv(&battery_voltage_mv) == ESP_OK) {
+        snprintf(
+            battery_text,
+            sizeof(battery_text),
+            "BAT %.2fV",
+            (double)battery_voltage_mv / 1000.0
+        );
+    }
+
+    uint64_t uptime_seconds =
+        (uint64_t)esp_timer_get_time() / 1000000ULL;
+    uint64_t uptime_days = uptime_seconds / 86400ULL;
+    unsigned long hours = (unsigned long)((uptime_seconds / 3600ULL) % 24ULL);
+    unsigned long minutes = (unsigned long)((uptime_seconds / 60ULL) % 60ULL);
+    unsigned long seconds = (unsigned long)(uptime_seconds % 60ULL);
+    if (uptime_days > 0) {
+        snprintf(
+            uptime_text,
+            sizeof(uptime_text),
+            "UP %luD %02lu:%02lu",
+            (unsigned long)uptime_days,
+            hours,
+            minutes
+        );
+    } else {
+        snprintf(
+            uptime_text,
+            sizeof(uptime_text),
+            "UP %02lu:%02lu:%02lu",
+            hours,
+            minutes,
+            seconds
+        );
     }
 
     xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
@@ -284,6 +356,8 @@ static void draw_time_and_temperature(const eye_config_t *config)
         framebuffer,
         sizeof(framebuffer),
         time_text,
+        battery_text,
+        uptime_text,
         temperature_text,
         config->invert
     ));
@@ -302,9 +376,9 @@ static void eye_animation_task(void *arg)
         app_config_get_eye(&cfg);
 
         if (is_info_screen_active()) {
-            draw_time_and_temperature(&cfg);
+            draw_info_screen(&cfg);
             oled_update();
-            vTaskDelay(pdMS_TO_TICKS(500));
+            vTaskDelay(pdMS_TO_TICKS(250));
             continue;
         }
 
@@ -527,7 +601,7 @@ static void touch_sensor_task(void *arg)
                 press_started = xTaskGetTickCount();
                 long_press_triggered = false;
             } else if (long_press_triggered) {
-                ESP_LOGI(TAG, "Released time and temperature screen");
+                ESP_LOGI(TAG, "Released clock, battery, and uptime screen");
                 long_press_triggered = false;
             } else {
                 eye_theme_t next_theme;
@@ -548,10 +622,229 @@ static void touch_sensor_task(void *arg)
             xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
             info_screen_active = true;
             xSemaphoreGive(telemetry_mutex);
-            ESP_LOGI(TAG, "Touch held; showing time and temperature");
+            ESP_LOGI(TAG, "Touch held; showing clock, battery, and uptime");
         }
 
         vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+static esp_err_t battery_adc_init(void)
+{
+    const adc_oneshot_unit_init_cfg_t unit_config = {
+        .unit_id = ADC_UNIT_1,
+    };
+    esp_err_t result = adc_oneshot_new_unit(&unit_config, &battery_adc_unit);
+    if (result != ESP_OK) {
+        return result;
+    }
+
+    const adc_oneshot_chan_cfg_t channel_config = {
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    result = adc_oneshot_config_channel(
+        battery_adc_unit,
+        BATTERY_ADC_CHANNEL,
+        &channel_config
+    );
+    if (result != ESP_OK) {
+        (void)adc_oneshot_del_unit(battery_adc_unit);
+        battery_adc_unit = NULL;
+        return result;
+    }
+
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    const adc_cali_curve_fitting_config_t cali_config = {
+        .unit_id = ADC_UNIT_1,
+        .chan = BATTERY_ADC_CHANNEL,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    result = adc_cali_create_scheme_curve_fitting(
+        &cali_config,
+        &battery_adc_cali
+    );
+#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    const adc_cali_line_fitting_config_t cali_config = {
+        .unit_id = ADC_UNIT_1,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    result = adc_cali_create_scheme_line_fitting(
+        &cali_config,
+        &battery_adc_cali
+    );
+#else
+    result = ESP_ERR_NOT_SUPPORTED;
+#endif
+
+    battery_adc_calibrated = result == ESP_OK;
+    battery_adc_ready = true;
+    ESP_LOGI(TAG, "Battery voltage ADC initialized on GPIO1 / ADC1_CH1");
+    if (!battery_adc_calibrated) {
+        ESP_LOGW(
+            TAG,
+            "ADC calibration unavailable; using nominal scale: %s",
+            esp_err_to_name(result)
+        );
+    }
+    return ESP_OK;
+}
+
+static esp_err_t battery_adc_read_mv(uint32_t *battery_voltage_mv)
+{
+    if (battery_voltage_mv == NULL || !battery_adc_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    int raw_total = 0;
+    for (size_t i = 0; i < BATTERY_ADC_SAMPLE_COUNT; i++) {
+        int raw = 0;
+        esp_err_t result = adc_oneshot_read(
+            battery_adc_unit,
+            BATTERY_ADC_CHANNEL,
+            &raw
+        );
+        if (result != ESP_OK) {
+            return result;
+        }
+        raw_total += raw;
+    }
+
+    int averaged_raw =
+        (raw_total + (int)(BATTERY_ADC_SAMPLE_COUNT / 2)) /
+        (int)BATTERY_ADC_SAMPLE_COUNT;
+    int adc_voltage_mv = 0;
+    esp_err_t result;
+    if (battery_adc_calibrated) {
+        result = adc_cali_raw_to_voltage(
+            battery_adc_cali,
+            averaged_raw,
+            &adc_voltage_mv
+        );
+        if (result != ESP_OK) {
+            return result;
+        }
+    } else {
+        adc_voltage_mv =
+            (averaged_raw * BATTERY_ADC_NOMINAL_FULL_SCALE_MV +
+             BATTERY_ADC_RAW_MAX / 2) /
+            BATTERY_ADC_RAW_MAX;
+    }
+
+    uint32_t measured_battery_mv =
+        (uint32_t)adc_voltage_mv * BATTERY_DIVIDER_MULTIPLIER;
+    if (measured_battery_mv < BATTERY_VOLTAGE_MIN_MV ||
+        measured_battery_mv > BATTERY_VOLTAGE_MAX_MV) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    *battery_voltage_mv = measured_battery_mv;
+    return ESP_OK;
+}
+
+static esp_err_t request_battery_alert(void)
+{
+    const speaker_command_t request = {
+        .type = SPEAKER_COMMAND_BATTERY_ALERT,
+    };
+    if (speaker_request_queue == NULL ||
+        xQueueSend(speaker_request_queue, &request, 0) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
+}
+
+static void battery_monitor_task(void *arg)
+{
+    (void)arg;
+
+    bool low_warning_logged = false;
+    bool critical_warning_logged = false;
+    bool alert_queued = false;
+    TickType_t last_alert_tick = 0;
+    TickType_t last_wake = xTaskGetTickCount();
+
+    while (1) {
+        uint32_t battery_voltage_mv = 0;
+        esp_err_t result = battery_adc_read_mv(&battery_voltage_mv);
+        uint64_t uptime_seconds =
+            (uint64_t)esp_timer_get_time() / 1000000ULL;
+
+        if (result == ESP_OK) {
+            ESP_LOGI(
+                TAG,
+                "BATTERY_LOG,uptime_s=%llu,voltage_mv=%lu",
+                (unsigned long long)uptime_seconds,
+                (unsigned long)battery_voltage_mv
+            );
+
+            if (battery_voltage_mv <= BATTERY_CRITICAL_MV) {
+                if (!critical_warning_logged) {
+                    ESP_LOGE(
+                        TAG,
+                        "BATTERY_CRITICAL,uptime_s=%llu,voltage_mv=%lu,threshold_mv=%u",
+                        (unsigned long long)uptime_seconds,
+                        (unsigned long)battery_voltage_mv,
+                        BATTERY_CRITICAL_MV
+                    );
+                    critical_warning_logged = true;
+                }
+                low_warning_logged = true;
+                TickType_t now = xTaskGetTickCount();
+                if (!alert_queued ||
+                    now - last_alert_tick >=
+                        pdMS_TO_TICKS(BATTERY_ALERT_REPEAT_MS)) {
+                    esp_err_t alert_result = request_battery_alert();
+                    if (alert_result == ESP_OK) {
+                        alert_queued = true;
+                        last_alert_tick = now;
+                        ESP_LOGW(
+                            TAG,
+                            "BATTERY_ALERT_QUEUED,uptime_s=%llu,voltage_mv=%lu",
+                            (unsigned long long)uptime_seconds,
+                            (unsigned long)battery_voltage_mv
+                        );
+                    } else {
+                        ESP_LOGE(
+                            TAG,
+                            "Failed to queue battery alert: %s",
+                            esp_err_to_name(alert_result)
+                        );
+                    }
+                }
+            } else if (battery_voltage_mv <= BATTERY_LOW_WARNING_MV) {
+                if (!low_warning_logged) {
+                    ESP_LOGW(
+                        TAG,
+                        "BATTERY_LOW,uptime_s=%llu,voltage_mv=%lu,threshold_mv=%u",
+                        (unsigned long long)uptime_seconds,
+                        (unsigned long)battery_voltage_mv,
+                        BATTERY_LOW_WARNING_MV
+                    );
+                    low_warning_logged = true;
+                }
+            } else if (battery_voltage_mv >=
+                       BATTERY_LOW_WARNING_MV +
+                           BATTERY_WARNING_RESET_HYSTERESIS_MV) {
+                low_warning_logged = false;
+                critical_warning_logged = false;
+                alert_queued = false;
+            }
+        } else {
+            ESP_LOGW(
+                TAG,
+                "BATTERY_LOG,uptime_s=%llu,read_error=%s",
+                (unsigned long long)uptime_seconds,
+                esp_err_to_name(result)
+            );
+        }
+
+        vTaskDelayUntil(
+            &last_wake,
+            pdMS_TO_TICKS(BATTERY_LOG_INTERVAL_MS)
+        );
     }
 }
 
@@ -560,10 +853,21 @@ static void collect_telemetry(web_telemetry_t *out)
     if (out == NULL) {
         return;
     }
+
+    uint32_t battery_voltage_mv = 0;
+    esp_err_t battery_result = battery_adc_read_mv(&battery_voltage_mv);
+    if (battery_result != ESP_OK &&
+        battery_result != ESP_ERR_INVALID_RESPONSE &&
+        battery_result != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "Battery ADC read failed: %s", esp_err_to_name(battery_result));
+    }
+
     xSemaphoreTake(telemetry_mutex, portMAX_DELAY);
     out->imu_ready = imu_ready;
     out->imu = latest_imu;
     out->touched = touch_active;
+    out->battery_voltage_valid = battery_result == ESP_OK;
+    out->battery_voltage_mv = battery_voltage_mv;
     xSemaphoreGive(telemetry_mutex);
 }
 
@@ -584,6 +888,164 @@ static void time_service_init(void)
     ESP_LOGI(TAG, "SNTP configured; clock will update when internet is available");
 }
 
+static esp_err_t request_speaker_test(void)
+{
+    const speaker_command_t request = {
+        .type = SPEAKER_COMMAND_START_TEST,
+    };
+    if (speaker_request_queue == NULL ||
+        xQueueSend(speaker_request_queue, &request, 0) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t request_speaker_test_stop(void)
+{
+    const speaker_command_t request = {
+        .type = SPEAKER_COMMAND_STOP_TEST,
+    };
+    if (speaker_request_queue == NULL ||
+        xQueueSend(speaker_request_queue, &request, 0) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t speaker_play_battery_alert(void)
+{
+    uint16_t speaker_volume = app_config_get_speaker_volume();
+    if (speaker_volume > 90) {
+        speaker_volume = 90;
+    }
+
+    speaker_test_tone_t tone = {0};
+    esp_err_t result = speaker_test_tone_start(&tone);
+    if (result != ESP_OK) {
+        return result;
+    }
+
+    ESP_LOGW(
+        TAG,
+        "Battery critical alert beep started at %u%%",
+        (unsigned int)speaker_volume
+    );
+    for (size_t beep = 0; beep < 3 && result == ESP_OK; beep++) {
+        for (size_t frame = 0; frame < 19 && result == ESP_OK; frame++) {
+            result = speaker_test_tone_write(&tone, speaker_volume);
+        }
+        for (size_t frame = 0; frame < 19 && result == ESP_OK; frame++) {
+            result = speaker_test_tone_write(&tone, 0);
+        }
+    }
+
+    esp_err_t stop_result = speaker_test_tone_stop(&tone);
+    return result == ESP_OK ? stop_result : result;
+}
+
+static void speaker_task(void *arg)
+{
+    (void)arg;
+
+    uint16_t speaker_volume = app_config_get_speaker_volume();
+    esp_err_t result = speaker_play_welcome(speaker_volume);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "Welcome audio playback failed: %s", esp_err_to_name(result));
+    }
+
+    speaker_test_tone_t tone = {0};
+    bool test_active = false;
+    TickType_t test_started = 0;
+    speaker_command_t request;
+    while (1) {
+        if (!test_active) {
+            if (xQueueReceive(
+                    speaker_request_queue,
+                    &request,
+                    portMAX_DELAY
+                ) == pdTRUE) {
+                if (request.type == SPEAKER_COMMAND_START_TEST) {
+                    speaker_volume = app_config_get_speaker_volume();
+                    result = speaker_test_tone_start(&tone);
+                    if (result != ESP_OK) {
+                        ESP_LOGE(
+                            TAG,
+                            "Speaker test tone start failed: %s",
+                            esp_err_to_name(result)
+                        );
+                    } else {
+                        test_active = true;
+                        test_started = xTaskGetTickCount();
+                        ESP_LOGI(
+                            TAG,
+                            "Speaker test beep started at %u%% volume",
+                            (unsigned int)speaker_volume
+                        );
+                    }
+                } else if (request.type == SPEAKER_COMMAND_BATTERY_ALERT) {
+                    result = speaker_play_battery_alert();
+                    if (result != ESP_OK) {
+                        ESP_LOGE(
+                            TAG,
+                            "Battery critical alert failed: %s",
+                            esp_err_to_name(result)
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
+        speaker_volume = app_config_get_speaker_volume();
+        result = speaker_test_tone_write(&tone, speaker_volume);
+        if (result != ESP_OK) {
+            ESP_LOGE(TAG, "Speaker test tone write failed: %s", esp_err_to_name(result));
+            (void)speaker_test_tone_stop(&tone);
+            test_active = false;
+            continue;
+        }
+
+        if (xTaskGetTickCount() - test_started >= pdMS_TO_TICKS(30000)) {
+            result = speaker_test_tone_stop(&tone);
+            test_active = false;
+            ESP_LOGI(TAG, "Speaker test beep stopped after 30 seconds");
+            if (result != ESP_OK) {
+                ESP_LOGE(TAG, "Speaker test tone stop failed: %s", esp_err_to_name(result));
+            }
+            continue;
+        }
+
+        if (xQueueReceive(speaker_request_queue, &request, 0) == pdTRUE) {
+            if (request.type == SPEAKER_COMMAND_STOP_TEST) {
+                result = speaker_test_tone_stop(&tone);
+                test_active = false;
+                ESP_LOGI(TAG, "Speaker test beep stopped");
+                if (result != ESP_OK) {
+                    ESP_LOGE(TAG, "Speaker test tone stop failed: %s", esp_err_to_name(result));
+                }
+            } else if (request.type == SPEAKER_COMMAND_BATTERY_ALERT) {
+                result = speaker_test_tone_stop(&tone);
+                test_active = false;
+                if (result != ESP_OK) {
+                    ESP_LOGE(
+                        TAG,
+                        "Speaker test tone stop failed before battery alert: %s",
+                        esp_err_to_name(result)
+                    );
+                }
+                result = speaker_play_battery_alert();
+                if (result != ESP_OK) {
+                    ESP_LOGE(
+                        TAG,
+                        "Battery critical alert failed: %s",
+                        esp_err_to_name(result)
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ============================================================
 // MAIN APPLICATION
 // ============================================================
@@ -598,6 +1060,14 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(app_config_init());
+    esp_err_t battery_adc_result = battery_adc_init();
+    if (battery_adc_result != ESP_OK) {
+        ESP_LOGE(
+            TAG,
+            "Battery voltage sensing unavailable: %s",
+            esp_err_to_name(battery_adc_result)
+        );
+    }
 
     touch_sensor_init();
     oled_init();
@@ -630,10 +1100,34 @@ void app_main(void)
 
     ESP_ERROR_CHECK(wifi_manager_init());
     time_service_init();
-    ESP_ERROR_CHECK(web_server_start(collect_telemetry));
+    speaker_request_queue = xQueueCreate(4, sizeof(speaker_command_t));
+    if (speaker_request_queue == NULL) {
+        ESP_LOGE(TAG, "Failed to create speaker request queue");
+        abort();
+    }
+    ESP_ERROR_CHECK(web_server_start(
+        collect_telemetry,
+        request_speaker_test,
+        request_speaker_test_stop
+    ));
     ota_updater_mark_valid();
 
     BaseType_t task_ret;
+
+    if (battery_adc_ready) {
+        task_ret = xTaskCreate(
+            battery_monitor_task,
+            "battery_monitor",
+            2048,
+            NULL,
+            1,
+            NULL
+        );
+        if (task_ret != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create battery monitor task");
+            abort();
+        }
+    }
 
     task_ret = xTaskCreate(
         led_blink_task,
@@ -684,6 +1178,19 @@ void app_main(void)
     );
     if (task_ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create eye animation task");
+        abort();
+    }
+
+    task_ret = xTaskCreate(
+        speaker_task,
+        "speaker",
+        4096,
+        NULL,
+        1,
+        NULL
+    );
+    if (task_ret != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create speaker task");
         abort();
     }
 }

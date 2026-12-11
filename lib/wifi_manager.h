@@ -8,6 +8,8 @@
 #include "esp_wifi_types.h"
 #include "app_config.h"
 
+#define WIFI_MANAGER_AP_IP_ADDRESS "192.168.77.1"
+
 typedef struct {
     char ap_ssid[APP_WIFI_SSID_MAX_LEN + 1];
     char ap_ip[16];
